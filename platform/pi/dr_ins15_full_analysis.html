@@ -90,6 +90,7 @@
   <li><a href="#s13">Parameters and tuning</a></li>
   <li><a href="#s14">Verification status and known limits</a></li>
   <li><a href="#s15">File map</a></li>
+  <li><a href="#s16"><strong>Complete algorithm — step by step</strong></a></li>
 </ol>
 </div>
 
@@ -102,6 +103,7 @@
   <li><strong>IMU chain:</strong> it turns raw counts into a vehicle-frame attitude, gravity-free forward acceleration and vertical yaw rate. This chain was proven on the bench with <code>imu_streamer</code> and <code>imu_rotation_dashboard.py</code>, and the same source files are compiled into the application.</li>
   <li><strong>Navigation filter (<code>dr_nav</code>):</strong> a 7-state vehicle EKF that fuses the IMU with GNSS position and velocity. It corrects heading drift at every stop (ZARU) and while driving with GNSS.</li>
 </ol>
+<p>Sections 2–13 describe each part. <a href="#s16">Section 16</a> walks through the complete algorithm in execution order, from power-on to the log line, with every formula and threshold.</p>
 
 <figure class="fig">
 <svg viewBox="0 0 880 330" role="img" aria-label="Data flow from sensors through drivers, IMU chain and navigation filter to outputs">
@@ -467,6 +469,250 @@ D    = [x; y; z]   (rows),   R_bv,new = D · R_bv,old</div>
 <tr><td><code>tools/plot_dr_log.py</code></td><td>drive-log analysis</td></tr>
 <tr><td><code>platform/pi/DR_APP_README.md</code>, <code>IMU_FIELD_CALIBRATION.md</code></td><td>operating instructions, calibration background</td></tr>
 </table></div>
+
+<!-- ===================================================================== -->
+<h2 id="s16">16. Complete algorithm — step by step</h2>
+
+<p class="note">The order below is the order of execution in the code. Phase A runs once at power-on. Phases B and C run in the kernel. Phase D runs for every IMU sample (~240 times per second) in the IMU thread. Phases E and F run in the GNSS and main threads. Notation: <code>R</code> = AHRS rotation vehicle→world, <code>R_bv</code> = mount rotation sensor→vehicle, <code>e_z</code> = (0, 0, 1), <code>T</code> = sample period, <code>dt</code> = time since the previous sample.</p>
+
+<h3>16.1 Overview of one IMU sample</h3>
+<pre>
+for every IMU sample k (IMU thread):
+    s        = read(/dev/mpu6050-0)                     # extended sample from the HW FIFO (B)
+    out      = imu_core(raw counts, t_k)                # scale, mount, boot cal, median, LPF  (D2)
+    fo       = imu_fusion(out, SFLP bias, g_ref)        # Mahony AHRS, gravity removal          (D4–D5)
+    a_fwd    = level-frame forward acceleration         #                                       (D5)
+    w_up     = rate about the local vertical            #                                       (D6)
+    still    = stationary_detector(out, last GNSS)      #                                       (D7)
+    ekf.predict(a_fwd, w_up, dt)                        #                                       (D9)
+    if still: every 0.1 s ekf.ZUPT(); ekf.ZARU(mean w_up)                                     # (D10)
+    for each new GNSS measurement m: validate, latency-correct, ekf.update(m)                # (D11)
+    alignment / saved-state / mode / mount-calibration / logging                              # (D12–D16)
+</pre>
+
+<h3>16.2 Phase A — power-on and initialisation</h3>
+<ol>
+  <li><strong>Command line and paths.</strong> Defaults: IMU <code>/dev/mpu6050-0</code>, GNSS <code>/dev/neo6m0</code>, base directory <code>/home/sijeo/dr_vehicle</code>, logs <code>/home/sijeo/nav_logs</code>, LED GPIO 13, button GPIO 26. Derived files: <code>imu_mount.txt</code>, <code>imu_calibration.bin</code>, <code>dr_state.txt</code>, <code>START_MOUNT_CAL</code>.</li>
+  <li><strong>Logs.</strong> Create <code>debug_&lt;stamp&gt;.log</code>, <code>navlog_&lt;stamp&gt;.csv</code> (with its header) and <code>imuframes_&lt;stamp&gt;.bin</code>.</li>
+  <li><strong>GPIO.</strong> Export the LED as an output and the button as an input (sysfs, plus <code>--gpio-base</code>).</li>
+  <li><strong>IMU device setup</strong> (<code>imu_setup</code>):
+    <ol type="a">
+      <li>Open the device, read WHO_AM_I and load the default pipeline configuration.</li>
+      <li>Set the gyro range to ±500 dps, read it back and set <code>gyro_lsb_per_dps = 1000/17.5 = 57.14</code>. If the accelerometer is not at ±8 g, rescale the matrix <code>C</code> by FS/8.</li>
+      <li>Read the ODR (240 Hz) and use it as the pipeline sample rate.</li>
+      <li>Set the chip filters through <code>SET_FILTER</code>: SFLP on, SFLP FIFO mask 4 (gyro bias only), FIFO streaming on. Gyro LPF1 6 and accel LPF2 2 stay at the driver defaults.</li>
+      <li>Select the extended read format; if the driver is too old, fall back to the legacy format without SFLP.</li>
+      <li>Mount: start from the preset (FLU identity, or FRD), then replace it with <code>imu_mount.txt</code> if that file holds a valid rotation (orthonormal, det = 1).</li>
+      <li><code>imu_pipeline_init</code>: load <code>imu_calibration.bin</code> if its configuration CRC matches; otherwise the boot calibration will run.</li>
+      <li><code>imu_fusion_init</code> with <code>kp = 0.3</code>, <code>ki = 0</code>.</li>
+    </ol>
+    If the IMU cannot be opened: LED blinks at 5 Hz and the program exits; systemd restarts it after 3 s.</li>
+  <li><strong>Start threads:</strong> GNSS thread, then IMU thread. The main thread continues with the LED and button loop (phase F).</li>
+  <li><strong>IMU thread initialisation:</strong> <code>dr_nav_init</code> sets P₀ = diag(100 m², 100 m², 4 (m/s)², π², (0.02 °/s)², 0.1², 0.01²). If <code>dr_state.txt</code> is valid, its <code>bg, ba, sg</code> seed the bias states.</li>
+</ol>
+
+<h3>16.3 Phase B — IMU driver, per FIFO drain (kernel)</h3>
+<ol>
+  <li><code>read()</code> calls <code>ism330_stream_fill</code>. If the sample queue is empty, or 4 periods have passed since the last drain, it drains the FIFO; otherwise it returns a queued sample. If the queue is empty and no data arrived, it sleeps 2 periods and retries (timeout 200 ms).</li>
+  <li><strong>Drain:</strong> read FIFO_STATUS1/2 → number of words <code>avail</code>, overrun flags; record the time <code>t_status</code>.</li>
+  <li>Read up to 96 words, 4 words (28 bytes) per I²C transfer.</li>
+  <li><strong>Decode each word:</strong> <code>tag = byte0 &gt;&gt; 3</code>, <code>cnt = (byte0 &gt;&gt; 1) &amp; 3</code>, then three little-endian int16 values.
+    <ul>
+      <li>0x01 gyro → x, y, z. 0x02 accel → stored z, y, x and reordered to x, y, z.</li>
+      <li>0x03 temperature, 0x16 SFLP gyro bias, 0x13/0x17 SFLP quaternion/gravity → latest-value registers.</li>
+    </ul></li>
+  <li><strong>Pairing:</strong> a gyro word and an accel word with the same <code>cnt</code> form one sample. A slot with a missing partner increments <code>dropped</code> and flags the next sample.</li>
+  <li><strong>Attach</strong> the latest temperature and SFLP values to the sample.</li>
+  <li><strong>Timestamps</strong> for the n samples of this drain (see §2.3):
+<div class="eq">lag    = words_left · n / words_parsed
+t_last = t_status − lag·T,     t_i,raw = t_last − (n−1−i)·T
+err    = t_i,raw − (t_prev + T)
+t_i    = err ≤ 4T ? t_prev + T + max(err, −T)/16  :  t_i,raw</div></li>
+  <li>Give each sample a sequence number and push it into the 512-entry queue (if the queue is full: <code>dropped++</code>).</li>
+</ol>
+
+<h3>16.4 Phase C — GNSS driver, per received byte and line (kernel)</h3>
+<ol>
+  <li><strong>Receive callback:</strong> count bytes, drop CR, and on LF close the line if it starts with <code>$</code> (≤ 127 characters). Keep a copy in <code>last_line</code> and queue it for the parse worker.</li>
+  <li><strong>Parse worker:</strong> verify the checksum (XOR of the bytes between <code>$</code> and <code>*</code> = the hex value after <code>*</code>), split on commas, and match the sentence type ignoring the talker ID.
+    <ul>
+      <li>RMC <code>A</code>: fix = 1; time, date, lat/lon (to degrees·10⁷), speed knots → mm/s, course. RMC <code>V</code>: fix = 0.</li>
+      <li>GGA quality &gt; 0: fix = 1; lat/lon, altitude, HDOP. Quality 0: fix = 0.</li>
+      <li>VTG (only while a fix exists and mode ≠ N): course, speed.</li>
+    </ul></li>
+  <li><strong>Counters:</strong> <code>pos_seq++</code> when a fixed position changed or a new UTC second started; <code>vel_seq++</code> likewise for speed/course; <code>nmea_seq++</code> for each recognised sentence. Validity flags are cleared on fix loss.</li>
+  <li><strong>Baud work, every 2 s:</strong> if the count of checksum-valid lines increased, lock the current rate; otherwise (auto mode) switch to the next candidate rate. After 10 s without valid lines, scan again.</li>
+</ol>
+
+<h3>16.5 Phase D — IMU thread, for every sample</h3>
+
+<h4>D1. Read the sample</h4>
+<p>Read one <code>mpu6050_ext_sample</code>. Time <code>t_k = t_ns · 10⁻⁹</code>, forced strictly increasing. Copy the SFLP fields and flags.</p>
+
+<h4>D2. <code>imu_core</code> — calibration and filtering</h4>
+<ol>
+  <li><strong>Scale.</strong>
+<div class="eq">a_s = C · raw_acc + O          C = 0.244e-3 · 9.80665 · I   (m/s², factory sensitivity at ±8 g)
+ω_raw = raw_gyro · (π/180) / 57.14                           (rad/s)</div></li>
+  <li><strong>Rate check.</strong> Compare <code>dt</code> with 2.5 T (sample gap flag) and track an EMA of the sample rate (flag if not 0.8–1.2 × nominal).</li>
+  <li><strong>Boot gyro calibration</strong> (until valid):
+    <ul>
+      <li>EMA with α = 0.05 of |a| and of each gyro axis.</li>
+      <li><em>Gross test:</em> ||a| − 9.807| &gt; 3 m/s² or any |ω| &gt; 20 °/s. <em>AC test:</em> |a| deviates from its EMA by &gt; 0.3 m/s², or ω from its EMA by &gt; 1.5 °/s.</li>
+      <li>Settle for 2 s without failing the tests, then accumulate means and variances for 20 s. Any failure restarts the settling.</li>
+      <li><em>Accept</em> if |bias| ≤ 15 °/s per axis, mean |a| within 8.8–10.8 m/s², accel variance ≤ 0.25 and gyro variance ≤ (0.5 °/s)². Store <code>b₀</code> (counts), <code>g_ref</code> = mean |a| and the measured rate, then save the file.</li>
+    </ul></li>
+  <li><strong>Bias and mount.</strong>
+<div class="eq">ω_s = ω_raw − b₀·(π/180)/57.14
+a_v = R_bv · a_s          ω_v = R_bv · ω_s</div></li>
+  <li><strong>Median</strong> of the last 5 samples per axis (6 axes).</li>
+  <li><strong>Low-pass</strong>, first order, cut-off f_c = 6 Hz:
+<div class="eq">α = 1 − exp(−2π · f_c · dt)        y_k = y_(k−1) + α·(median_k − y_(k−1))</div></li>
+  <li><strong>Statistics</strong> over a 2-s window: mean and standard deviation per axis, |a|, |ω|, bump duty (||a| − g| &gt; 5 m/s²).</li>
+  <li><strong>Flags and quality:</strong> stationary (||a| − g| &lt; 0.3 and every |ω| &lt; 1 °/s), saturation (≥ 98 % of full scale), gaps, rate, calibration state; quality score 0–100.</li>
+</ol>
+
+<h4>D3. Gravity reference</h4>
+<p><code>g_ref</code> = mean |a| from the boot calibration if valid, otherwise 9.80665 m/s². This cancels a uniform accelerometer scale error (this board reads ≈ 9.30 m/s²).</p>
+
+<h4>D4. <code>imu_fusion</code> — AHRS</h4>
+<ol>
+  <li><strong>Gyro for the AHRS.</strong> If the SFLP bias is valid: <code>b_s = gbias_raw · 4.375e-3 °/s</code> and <code>ω_A = R_bv·(ω_raw − b_s·π/180)</code>. Otherwise <code>ω_A = ω_v</code> (boot bias).</li>
+  <li><strong>Accelerometer trust:</strong> ||a_v,filt| − g_ref| &lt; 0.1·g_ref and no bump flag.</li>
+  <li><strong>Initialisation</strong> (first trusted sample): roll = atan2(a_y, a_z), pitch = atan2(−a_x, √(a_y² + a_z²)), yaw = 0 → quaternion q.</li>
+  <li><strong>Mahony update</strong> (dt ≤ 0.05 s):
+<div class="eq">v  = Rᵀ e_z = (2(xz − wy), 2(yz + wx), w² − x² − y² + z²)     predicted gravity direction
+e  = â × v                                                     (only if the accel is trusted)
+ω' = ω_A + kp·e + ∫ki·e dt                                     kp = 0.3, ki = 0
+q  ← q + ½ · q ⊗ (0, ω') · dt ,   q ← q/|q|</div></li>
+  <li><strong>Euler angles</strong> (ZYX, REP-103) for logging.</li>
+  <li><strong>SFLP monitor</strong> (only if the quaternion is batched): angle between the quaternion's gravity and the accelerometer at rest, smoothed with 0.98/0.02. Above 10° the SFLP attitude is flagged inconsistent and is never used.</li>
+</ol>
+
+<h4>D5. Gravity removal and level frame</h4>
+<div class="eq">g_b   = g_ref · Rᵀ e_z                         (gravity reaction in the vehicle frame)
+a_lin = a_v,filt − g_b                          (vehicle-frame linear acceleration)
+ψ_A   = atan2(R₁₀, R₀₀)
+a_lvl = Rz(−ψ_A) · R · a_v,filt − g_ref · e_z   (heading-free level frame)
+a_fwd = a_lvl,x                                  → input to the EKF</div>
+
+<h4>D6. Vertical yaw rate</h4>
+<div class="eq">ω_v,EKF = R_bv · ω_raw − gbias_vehicle·(π/180)    (or ω_v without SFLP)
+w_up    = R₂₀·ω₀ + R₂₁·ω₁ + R₂₂·ω₂               (third row of R: depends on roll and pitch only)</div>
+
+<h4>D7. Stationary detector</h4>
+<div class="eq">gnss_recent = a valid GNSS fix in the last 2 s
+imu_still   = |ω_filt| &lt; 1.0 °/s  AND  max σ_a &lt; (gnss_recent ? 0.20 : 0.08) m/s²
+gnss_slow   = NOT gnss_recent  OR  GNSS speed &lt; 0.3 m/s
+still       = imu_still AND gnss_slow, continuously for ≥ 1.0 s</div>
+<p>If the vehicle is seen moving (GNSS speed &gt; 1 m/s, or |a_fwd| &gt; 1 m/s² without GNSS), <code>moved_since_start</code> is set. It blocks use of the saved heading.</p>
+
+<h4>D8. IMU readiness</h4>
+<p>Navigation starts once the AHRS is valid and either the boot calibration is valid or the SFLP bias has been valid for 5 s.</p>
+
+<h4>D9. EKF prediction (every sample, also when parked)</h4>
+<div class="eq">ω̃ = (1 + sg)·w_up − bg
+v  ← v + (a_fwd − ba)·dt
+ψ  ← wrap(ψ + ω̃·dt)
+pE ← pE + v·cos ψ·dt,   pN ← pN + v·sin ψ·dt            (only after alignment)
+F  = I + dt·A   (A as in §6.2);   P ← F P Fᵀ + Q·dt        (skipped if dt ≤ 0 or dt &gt; 0.2 s)</div>
+
+<h4>D10. Stationary updates (every 0.1 s = 24 samples while still)</h4>
+<div class="eq">ZUPT:  z = 0,            h = v,   R = (0.02 m/s)²
+ZARU:  z = mean(w_up),   h = bg,  R = (0.01 °/s)²     ← removes the 0.28–0.29 °/min residual drift</div>
+
+<h4>D11. GNSS measurements (all entries queued in the mailbox)</h4>
+<ol>
+  <li>Record the measurement for logging. Skip it if it was rejected by validation (phase E), if the <code>--outage-test</code> window is active, or if the IMU is not ready.</li>
+  <li><code>lag = clamp(now − t_m, 0, 1 s)</code>, where <code>t_m</code> = detection time − GNSS latency (0.10 s).</li>
+  <li><strong>Position</strong> (if <code>pos_seq</code> advanced):
+    <ul>
+      <li>z = (E, N) + v·lag·(cos ψ, sin ψ) (after alignment); σ = 1.5 m·√scale(HDOP).</li>
+      <li>Not yet positioned or not aligned: set the position directly.</li>
+      <li>Otherwise, NIS ≤ 13.8: update. NIS above the gate: reject; after 5 consecutive rejections, re-anchor (set the position, log <code>snap_applied</code>).</li>
+    </ul></li>
+  <li><strong>Velocity</strong> (if <code>vel_seq</code> advanced): ψ_g = 90° − course; v_E = s·cos ψ_g, v_N = s·sin ψ_g.
+    <ul>
+      <li>Not aligned, positioned, course valid and s &gt; 4 m/s: <strong>align</strong> ψ = ψ_g (σ 3°), v = s (σ 0.3 m/s).</li>
+      <li>Aligned and s &gt; 3 m/s with a valid course: update with z = (v_E, v_N), h = (v·cos ψ, v·sin ψ), R = (0.15 m/s)², gate 4 × 13.8.</li>
+      <li>Aligned and s ≤ 3 m/s: speed update with z = s, h = |v|.</li>
+    </ul></li>
+</ol>
+
+<h4>D12. Heading from the saved state</h4>
+<p>If not aligned, the saved state is valid and the vehicle has not moved since power-up:</p>
+<ul>
+  <li>if positioned and the saved position is within 20 m: align to the saved heading (σ 5°, v = 0);</li>
+  <li>if no GNSS has arrived 30 s after the IMU became ready: set the ENU origin and position from the saved state (σ 10 m) and align.</li>
+</ul>
+
+<h4>D13. Mode</h4>
+<div class="eq">INIT       IMU not ready
+WAIT_GNSS  not positioned
+ALIGNING   positioned, heading unknown
+NAV_GNSS   aligned and a GNSS update used within the last 2 s
+NAV_DR     aligned, no GNSS update for 2 s</div>
+
+<h4>D14. Mount calibration (only while active)</h4>
+<ol>
+  <li><strong>Step 1, level:</strong> while still, average a_v,filt for 5 s → f₁. Motion restarts the average.</li>
+  <li><strong>Step 2, turned:</strong> while moving, integrate w_up → Δyaw. At the next 5-s still capture: if 150° ≤ |Δyaw| ≤ 210° → f₂; if |Δyaw| &gt; 20° but outside that range, log and wait for the next stop. A short button press skips this step (f₂ absent).</li>
+  <li><strong>Step 3, forward:</strong> from standstill, within 4 s of moving off, use the samples where the horizontal part of (a_v − f_last) is ≥ 0.8 m/s² and |w_up| &lt; 3 °/s. After 1 s of such samples → f_fwd.</li>
+  <li><strong>Solve and apply:</strong>
+<div class="eq">up = normalise(f̂₁ + f̂₂)   (or f̂₁)
+h  = (f_fwd − f_last) − ((f_fwd − f_last)·up)·up
+x  = h/|h|,   y = up × x,   D = [x; y; up]
+R_bv ← D · R_bv;  save imu_mount.txt;  re-stamp imu_calibration.bin;  reset the AHRS and bg, ba, sg</div></li>
+  <li>The whole procedure times out after 15 min. The LED shows the step number; the result is shown for 3 s.</li>
+</ol>
+
+<h4>D15. Outputs</h4>
+<ul>
+  <li><strong>UDP</strong> (if <code>--udp</code> is set): send a v3 frame (372 bytes) for every sample, and handle <code>IMUCTL</code> commands (mount delta/reset, get mount) from the dashboard.</li>
+  <li><strong><code>imuframes</code> .bin:</strong> one frame every 1/50 s.</li>
+  <li><strong><code>navlog</code> CSV:</strong> one row every 0.1 s. It includes the DR position converted back to lat/lon (inverse of the local tangent plane) and the DR − GNSS error.</li>
+  <li>Flush every 1 s.</li>
+</ul>
+
+<h4>D16. Saved state</h4>
+<p>While still and aligned, every 10 s (and at exit): write lat, lon, ψ, bg, ba, sg to <code>dr_state.txt</code> atomically (write a temp file, <code>fsync</code>, rename).</p>
+
+<h3>16.6 Phase E — GNSS thread, every 20 ms</h3>
+<ol>
+  <li>At start: probe <code>GET_FIX_V2</code>, then <code>GET_FIX</code>. If both return ENOTTY, log the header mismatch and stop the thread.</li>
+  <li>Poll the snapshot. Fresh = <code>pos_seq</code> or <code>vel_seq</code> changed (v1: UTC changed); otherwise sleep and repeat.</li>
+  <li>Measurement time <code>t_m</code> = boot time − 0.10 s; convert units (deg·10⁷, mm, mm/s, deg·10⁵, HDOP·100).</li>
+  <li><strong>ENU origin:</strong> the first fresh fix with HDOP ≤ 5 (or HDOP not reported) sets lat₀, lon₀ and
+<div class="eq">M  = a(1 − e²)/(1 − e² sin²φ₀)^1.5      N_cos = a·cos φ₀/√(1 − e² sin²φ₀)
+E  = Δλ·N_cos,   N = Δφ·M          (WGS-84: a = 6378137 m, e² = 6.69438e-3)</div></li>
+  <li><strong>Validate:</strong> fix present; lat/lon in range and non-zero; altitude −500…9000 m; speed 0…45 m/s; HDOP ≤ 5. Against the previous accepted fix: jump ≤ 60 m and ≤ 45 m/s; speed change ≤ 8 m/s².</li>
+  <li><strong>HDOP scale for R:</strong> 1 if HDOP ≤ 2; HDOP²/4 if ≤ 4; otherwise 6.25.</li>
+  <li>Push the measurement (accepted or rejected with a reason) into the 16-entry mailbox under the mutex.</li>
+</ol>
+
+<h3>16.7 Phase F — main thread, every 20 ms</h3>
+<ol>
+  <li><strong>LED:</strong> compute the pattern from the mode, the calibration step and result, and the uncalibrated-mount overlay (§11). While the button is held: solid after 3 s, off after 10 s.</li>
+  <li><strong>Button:</strong> debounce over 3 reads (60 ms). On release: &lt; 3 s → marker (or skip step 2 during calibration); 3–10 s → start or abort the mount calibration; ≥ 10 s → clean shutdown.</li>
+  <li><strong>Trigger file:</strong> if <code>START_MOUNT_CAL</code> exists, delete it and start the calibration.</li>
+  <li><strong>Durability:</strong> <code>fsync</code> the navlog and imuframes files every 10 s.</li>
+</ol>
+
+<h3>16.8 Generic EKF measurement update (used by every update in D10–D11)</h3>
+<div class="eq">y   = z − h(x)                         innovation
+S   = H P Hᵀ + R
+NIS = yᵀ S⁻¹ y                         compared with the gate before applying
+K   = P Hᵀ S⁻¹
+x   ← x + K y ,   ψ ← wrap(ψ)
+P   ← (I − K H) P (I − K H)ᵀ + K R Kᵀ  (Joseph form),   P ← (P + Pᵀ)/2</div>
+
+<h3>16.9 Phase G — shutdown</h3>
+<ol>
+  <li>SIGINT/SIGTERM or a 10-s button press sets <code>stop</code>.</li>
+  <li>The IMU thread saves the state; the threads are joined.</li>
+  <li>The LED is switched off; the logs are flushed, <code>fsync</code>'d and closed.</li>
+  <li>After a button-requested stop, the app runs <code>sync</code> and <code>shutdown -h now</code>.</li>
+</ol>
 
 </body>
 </html>
