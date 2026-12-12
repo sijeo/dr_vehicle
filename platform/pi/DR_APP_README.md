@@ -316,6 +316,7 @@ loop: keep it in step with the C code. Use it to try a change before a drive:
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv                       # current code
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --fixes none          # pre-2026-12-12 behaviour
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --vmax-margin 3 --reacq-n 2   # try other limits
+python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --outage-test log    # the outages the drive itself simulated
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --outage-test 60,20   # GNSS off 20 s per minute
 ```
 

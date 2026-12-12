@@ -807,13 +807,19 @@ static void *imu_thread(void *arg) {
                 raw_v[r] = 0.0f;
                 for (i = 0; i < 3; i++) raw_v[r] += A->pl.cfg.mount_R_bv[r][i] * out.gyro_sensor_raw_rps[i];
             }
-            if (!gb_init && A->imu_ok) {         /* boot calibration or SFLP bias available */
+            /* Start value: the SFLP bias once it has been delivered for 5 s (at the
+             * first samples its flag is set but the words are still 0: the
+             * 2026-12-12 21-27-57 run started from 0.000), else the boot calibration. */
+            bool sflp_settled = (fo.flags & IMU_FF_AHRS_SFLP_BIAS) && t_gbias_since >= 0 && t - t_gbias_since > 5.0 &&
+                                (fo.gbias_sflp_dps[0] != 0.0f || fo.gbias_sflp_dps[1] != 0.0f || fo.gbias_sflp_dps[2] != 0.0f);
+            bool boot_cal = out.cal_state == IMU_CAL_VALID;
+            if (!gb_init && A->imu_ok && (sflp_settled || boot_cal)) {
                 for (r = 0; r < 3; r++)
-                    gb_v[r] = (fo.flags & IMU_FF_AHRS_SFLP_BIAS) ? fo.gbias_sflp_dps[r] * (float)D2R
-                                                                 : raw_v[r] - out.gyro_vehicle_unfiltered_rps[r];
+                    gb_v[r] = sflp_settled ? fo.gbias_sflp_dps[r] * (float)D2R
+                                           : raw_v[r] - out.gyro_vehicle_unfiltered_rps[r];
                 gb_init = true;
                 dbg(A, "gyro bias from %s: %.3f %.3f %.3f dps (then learnt at stops)",
-                    (fo.flags & IMU_FF_AHRS_SFLP_BIAS) ? "SFLP" : "boot cal", gb_v[0] * R2D, gb_v[1] * R2D, gb_v[2] * R2D);
+                    sflp_settled ? "SFLP" : "boot cal", gb_v[0] * R2D, gb_v[1] * R2D, gb_v[2] * R2D);
             } else if (gb_init && was_still && dt > 0.0) {
                 float k = (float)fmin(dt / GYRO_BIAS_TAU_S, 1.0);
                 for (r = 0; r < 3; r++) gb_v[r] += k * (raw_v[r] - gb_v[r]);

@@ -26,6 +26,9 @@ Keep it in step with the C code when either changes.
   recent stationary detector: GNSS speed counts for 2 s after arrival (was 2 s after measurement time)
   ahrsdr no AHRS accelerometer correction while dead-reckoning (moving): the tilt error at the
          outage start stays constant and the EKF's ba (learnt against GNSS) cancels it
+  agate  no AHRS tilt correction while accelerating / braking / turning (level accel departs from
+         its 20 s mean by > AHRS_AGATE_MPS2)
+  tiltcomp  add back the pitch the AHRS absorbed from accelerations: (kp/g) * integral(a_fwd)
   rough  no AHRS tilt correction on rough road (accelerometer std > AHRS_ROUGH_ACC_STD)
   still  stationary detector thresholds for an idling engine (acc std 0.20, gyro 0.5 / 0.4 dps)
   rawacc a_fwd = vehicle-frame forward accelerometer (gravity from mount/road pitch -> EKF ba)
@@ -76,6 +79,12 @@ DR_VMAX_MARGIN, DR_VMAX_RATE, DR_VMIN, DR_VLIMIT_SIGMA = 5.0, 0.0, -2.0, 0.3
 GYRO_BIAS_TAU_S = 5.0
 # fix "rough": no AHRS tilt correction while the accelerometer 2 s std exceeds this (rough road)
 AHRS_ROUGH_ACC_STD = 0.5
+# fix "agate": no AHRS tilt correction while the level horizontal accel departs from its slow
+# mean by more than this (braking / accelerating / turning): 2026-12-12 21-27-57, a 1.8 m/s^2
+# braking tilted the AHRS ~3 deg and left +0.5 m/s^2 on a_fwd for ~20 s (+6.7 m/s in the outage)
+AHRS_AGATE_MPS2, AHRS_AGATE_TAU_S = 0.4, 20.0
+# fix "tiltcomp": model of the AHRS pitch absorption, added back to a_fwd (slow leak for robustness)
+TILT_LEAK_S = 300.0
 # fix "still": stationary detector from the 2026-12-12 evening logs (engine idling: acc std p90
 # 0.10-0.15 at stops; gyro norm p97 0.35-0.45 at stops, p1 0.25-0.29 moving)
 STILL2_ACC_STD, STILL2_GYRO_DPS, STILL2_GYRO_DPS_NO_GNSS = 0.20, 0.5, 0.4
@@ -430,6 +439,12 @@ def run(frames, nav, fixes, outage, t_start):
     fix_bias, fix_recent = "bias" in fixes, "recent" in fixes
     fix_ahrsdr = "ahrsdr" in fixes
     fix_rough, fix_still = "rough" in fixes, "still" in fixes
+    fix_agate = "agate" in fixes
+    fix_tilt = "tiltcomp" in fixes
+    tilt_hat = 0.0                                  # modelled AHRS pitch absorption, rad (fix tiltcomp)
+    kp_applied = 0.0
+    a_lp = np.zeros(2)                              # slow mean of the level horizontal accel (fix agate)
+    a_trans = np.zeros(2)
     R_bv = mount_from_frames(frames[frames.t > t_start])
     lat_pos, lat_vel = (GNSS_LAT_POS_S, GNSS_LAT_VEL_S) if fix_delay else (GNSS_LATENCY_S, GNSS_LATENCY_S)
     meas = gnss_measurements(nav, fix_gnss, lat_pos, lat_vel)
@@ -500,11 +515,11 @@ def run(frames, nav, fixes, outage, t_start):
         t_prev = t
         if fix_bias:
             w_raw = R_bv @ g_raw[k]
-            if gbias_own is None:
-                gbias_own = gb[k].copy()            # SFLP bias while parked at power-up
-            elif was_still and dt > 0:
+            if gbias_own is None and np.any(gb[k] != 0):
+                gbias_own = gb[k].copy()            # SFLP bias while parked at power-up (once delivered)
+            elif gbias_own is not None and was_still and dt > 0:
                 gbias_own += min(dt / GYRO_BIAS_TAU_S, 1.0) * (w_raw - gbias_own)
-            wv = w_raw - gbias_own
+            wv = w_raw - (gbias_own if gbias_own is not None else gb[k])
         else:
             wv = R_bv @ g_raw[k] - gb[k]
         a = acc_v[k]
@@ -529,6 +544,8 @@ def run(frames, nav, fixes, outage, t_start):
         else:
             acc_ok_dr = True
         acc_ok = abs(np.linalg.norm(acc_ahrs) - g_ref) < AHRS_ACC_TOL * g_ref and not bump[k]
+        if fix_agate and not was_still and (abs(a_trans[0]) > AHRS_AGATE_MPS2 or abs(a_trans[1]) > AHRS_AGATE_MPS2):
+            acc_ok = False                            # accelerating / braking: not a tilt reference
         if fix_rough and acc_std[k] > AHRS_ROUGH_ACC_STD:
             acc_ok = False                            # rough road: the accelerometer is no tilt reference
         if not ahrs.initialized:
@@ -536,6 +553,7 @@ def run(frames, nav, fixes, outage, t_start):
                 ahrs.init_from_accel(a)
         elif 0 < dt <= 0.05:
             ahrs.update(wv, acc_ahrs, dt, acc_ok and acc_ok_dr, kp)
+            kp_applied = kp if (acc_ok and acc_ok_dr) else 0.0
             if fix_ahrs and gyro_norm[k] < 2.0 and abs(np.linalg.norm(a) - g_ref) < 0.03 * g_ref:
                 R = quat_to_mat(ahrs.q)
                 if angle_deg(a, R[2]) > AHRS_REINIT_TILT_DEG:     # attitude lost: restart from gravity
@@ -546,6 +564,17 @@ def run(frames, nav, fixes, outage, t_start):
         Rz_inv = np.array([[cy, sy, 0], [-sy, cy, 0], [0, 0, 1]])
         a_lvl = Rz_inv @ R @ a
         a_fwd = a[0] if fix_rawacc else a_lvl[0]      # rawacc: gravity leak left to the EKF's ba
+        if fix_tilt and dt > 0:
+            # The AHRS turns its pitch toward the accelerometer at rate kp * (level accel / g): the
+            # tilt it absorbs from an acceleration is (kp/g) * integral(a_fwd). Add it back; the
+            # constant left over (true tilt error at the start) is the EKF's ba.
+            tilt_hat += kp_applied * a_lvl[0] / g_ref * dt
+            tilt_hat -= tilt_hat * min(dt / TILT_LEAK_S, 1.0)
+            a_fwd = a_lvl[0] + g_ref * tilt_hat
+        if fix_agate and dt > 0:
+            hz = np.array([a_lvl[0], a_lvl[1] - abs(nav_f.x[V]) * w_up])   # minus centripetal
+            a_lp += min(dt / AHRS_AGATE_TAU_S, 1.0) * (hz - a_lp)
+            a_trans = hz - a_lp
         w_up = R[2] @ wv
         # ---- stationary detector ----
         if fix_still:
@@ -583,10 +612,10 @@ def run(frames, nav, fixes, outage, t_start):
             G["last"] = m; used["fresh"] = 1
             if m["reject"]:
                 used["reject"] = 1
-                if m["pos_fresh"] and not (outage and fmod_ok(t - t_start, outage)):
+                if m["pos_fresh"] and not (outage and in_outage(t, t_start, outage)):
                     G["good_run"] = 0
                 continue
-            if outage and fmod_ok(t - t_start, outage):
+            if outage and in_outage(t, t_start, outage):
                 continue
             if m["pos_fresh"]:            # good-fix run (any rejected fix above ended it)
                 G["good_run"] = G["good_run"] + 1 if not (m["hdop"] > GNSS_REACQ_HDOP) else 0   # unknown HDOP counts as good
@@ -665,7 +694,7 @@ def run(frames, nav, fixes, outage, t_start):
             ok = gm is not None and gm["reject"] == 0 and nav_f.positioned
             eE = nav_f.x[PE] - gm["e"] if ok else np.nan
             eN = nav_f.x[PN] - gm["n"] if ok else np.nan
-            sim = bool(outage) and fmod_ok(t - t_start, outage)
+            sim = bool(outage) and in_outage(t, t_start, outage)
             rows.append(dict(
                 time_s=t, mode=mode, ekf_lat=lat, ekf_lon=lon, E=nav_f.x[PE], N=nav_f.x[PN], speed_mps=nav_f.x[V],
                 heading_enu_deg=nav_f.x[PSI] * R2D, heading_cog_deg=(450 - nav_f.x[PSI] * R2D) % 360,
@@ -678,11 +707,22 @@ def run(frames, nav, fixes, outage, t_start):
                 gnss_reject=used["reject"], gnss_used_pos=used["pos"], gnss_used_vel=used["vel"],
                 snap_applied=used["snap"], reacq_active=used["reacq"], nis_pos=used.get("nis_pos", np.nan),
                 outage_s=(t - G["t_last_used"]) if nav_f.aligned and G["t_last_used"] > 0 else 0.0,
-                outage_sim=int(sim), zupt_active=int(zupt_now or still), a_fwd_mps2=a_fwd, w_up_dps=w_up * R2D))
+                outage_sim=int(sim), zupt_active=int(zupt_now or still), a_fwd_mps2=a_fwd, w_up_dps=w_up * R2D,
+                pitch_deg=-math.asin(max(-1.0, min(1.0, R[2, 0]))) * R2D, roll_deg=math.atan2(R[2, 1], R[2, 2]) * R2D))
             used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0, nis_pos=used.get("nis_pos", np.nan))
     out = pd.DataFrame(rows)
     out.attrs.update(reanchors=nav_f.n_reanchor, realigns=nav_f.n_realign, held=G["n_held"])
     return out
+
+
+def in_outage(t, t_start, outage):
+    """outage: (period, length) from the replay start, or ("log", times, flags) = the log's own."""
+    if not outage:
+        return False
+    if outage[0] == "log":
+        i = min(np.searchsorted(outage[1], t), len(outage[1]) - 1)
+        return bool(outage[2][i])
+    return fmod_ok(t - t_start, outage)
 
 
 def fmod_ok(t, outage):
@@ -772,7 +812,8 @@ def main() -> int:
     ap.add_argument("navlog", type=Path)
     ap.add_argument("--imu", type=Path, default=None, help="imuframes .bin (default: from the navlog name)")
     ap.add_argument("--fixes", default="gnss,delay,ahrs,ekf,reacq,vlimit,bias,recent,still")
-    ap.add_argument("--outage-test", default=None, help="P,L: ignore GNSS for L s every P s")
+    ap.add_argument("--outage-test", default=None,
+                    help="P,L: ignore GNSS for L s every P s; 'log': the outages the logged run simulated")
     ap.add_argument("--start", type=float, default=None,
                     help="replay start (s from log start; default: after a short mount cal, else 6 s)")
     ap.add_argument("--out", type=Path, default=None)
@@ -782,6 +823,8 @@ def main() -> int:
     ap.add_argument("--lat-pos", type=float, default=GNSS_LAT_POS_S, help="GNSS position latency, s (fix delay)")
     ap.add_argument("--lat-vel", type=float, default=GNSS_LAT_VEL_S, help="GNSS velocity latency, s (fix delay)")
     ap.add_argument("--along", default=AHRS_ALONG, choices=["ekf", "gnss", "none"])
+    ap.add_argument("--tilt-leak", type=float, default=TILT_LEAK_S, help="fix tiltcomp: leak time constant, s")
+    ap.add_argument("--agate", type=float, default=AHRS_AGATE_MPS2, help="fix agate: accel transient limit, m/s2")
     ap.add_argument("--rough-std", type=float, default=AHRS_ROUGH_ACC_STD, help="fix rough: accel std limit")
     ap.add_argument("--mount-corr", default=None, help="roll,pitch,yaw deg: extra mount rotation to try")
     ap.add_argument("--reacq-n", type=int, default=GNSS_REACQ_N, help="good fixes in a row to leave DR (fix reacq)")
@@ -797,6 +840,8 @@ def main() -> int:
                      GNSS_REACQ_N=args.reacq_n, GNSS_REACQ_HDOP=args.reacq_hdop, DR_VMAX_MARGIN=args.vmax_margin,
                      DR_VMAX_RATE=args.vmax_rate, DR_VMIN=args.vmin)
     globals()["AHRS_ROUGH_ACC_STD"] = args.rough_std
+    globals()["AHRS_AGATE_MPS2"] = args.agate
+    globals()["TILT_LEAK_S"] = args.tilt_leak
     if args.mount_corr:
         globals()["MOUNT_CORR"] = tuple(float(x) for x in args.mount_corr.split(","))
     if args.no_reinit:
@@ -815,11 +860,14 @@ def main() -> int:
         short_cal = len(mc) and mc.time_s.max() - mc.time_s.min() < 120.0
         t_start = (mc.time_s.max() + 1.0) if short_cal else t0 + 6.0
     fixes = set() if args.fixes == "none" else set(args.fixes.split(","))
-    outage = tuple(int(x) for x in args.outage_test.split(",")) if args.outage_test else None
+    if args.outage_test == "log":
+        outage = ("log", nav.time_s.to_numpy(), nav.outage_sim.to_numpy(int))
+    else:
+        outage = tuple(int(x) for x in args.outage_test.split(",")) if args.outage_test else None
     rep = run(frames, nav, fixes, outage, t_start)
     out = args.out or args.navlog.with_name(args.navlog.stem + "_replay_" + (args.fixes.replace(",", "+")) + ".csv")
     rep.to_csv(out, index=False, float_format="%.6f")
-    print(f"fixes: {sorted(fixes) or 'none'}; outage test: {outage}; wrote {out}")
+    print(f"fixes: {sorted(fixes) or 'none'}; outage test: {args.outage_test}; wrote {out}")
     for k, v in metrics(rep, nav, t_start, args.ref_lat).items():
         print(f"  {k:26s} {v:.3f}" if isinstance(v, float) else f"  {k:26s} {v}")
     return 0
