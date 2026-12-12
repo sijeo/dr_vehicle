@@ -13,7 +13,7 @@ The chain is a line-for-line Python port of
   dr_dead_reckoning_app_ins15_v3.c    stationary detector, ZUPT/ZARU, GNSS gating, modes
 Keep it in step with the C code when either changes.
 
---fixes selects the behaviour (comma separated, default: all but rawacc):
+--fixes selects the behaviour (comma separated, default: all but ahrsdr, rough, rawacc):
   gnss   one position per GNSS epoch (the GGA one) and epoch-aware jump check
          (driver/app fix: the RMC position repeats the previous epoch)
   ahrs   AHRS accel correction compensated for vehicle motion, low gain while moving
@@ -22,6 +22,12 @@ Keep it in step with the C code when either changes.
   reacq  after a DR period GNSS is used again only after GNSS_REACQ_N good fixes in a row
          (HDOP <= GNSS_REACQ_HDOP, none rejected)
   vlimit while dead-reckoning the speed is held within [DR_VMIN, last GNSS speed + margin]
+  bias   gyro bias learnt at confirmed stops (the SFLP bias only at power-up)
+  recent stationary detector: GNSS speed counts for 2 s after arrival (was 2 s after measurement time)
+  ahrsdr no AHRS accelerometer correction while dead-reckoning (moving): the tilt error at the
+         outage start stays constant and the EKF's ba (learnt against GNSS) cancels it
+  rough  no AHRS tilt correction on rough road (accelerometer std > AHRS_ROUGH_ACC_STD)
+  still  stationary detector thresholds for an idling engine (acc std 0.20, gyro 0.5 / 0.4 dps)
   rawacc a_fwd = vehicle-frame forward accelerometer (gravity from mount/road pitch -> EKF ba)
          instead of the AHRS gravity-removed level accel
   none   the logged behaviour (use it to check that the port reproduces the log)
@@ -58,13 +64,32 @@ AHRS_ALONG = "none"         # longitudinal accel compensation for the AHRS: ekf 
 AHRS_KP, AHRS_KI = 0.3, 0.0
 AHRS_ACC_TOL = 0.10
 # fix "ahrs" (imu_fusion.c)
-AHRS_KP_MOVING = 0.1
+AHRS_KP_MOVING = 0.05      # 2026-12-12 evening logs: 0.05 best of 0.02-0.1 (C default)
 AHRS_MOVING_SPEED = 1.0
 AHRS_REINIT_TILT_DEG = 20.0
 # fix "reacq": after a DR period, GNSS is used again only after this many good fixes in a row
 GNSS_REACQ_N, GNSS_REACQ_HDOP = 3, 3.0
 # fix "vlimit": while dead-reckoning, speed is held within [DR_VMIN, last GNSS speed + margin]
 DR_VMAX_MARGIN, DR_VMAX_RATE, DR_VMIN, DR_VLIMIT_SIGMA = 5.0, 0.0, -2.0, 0.3
+# fix "bias": the SFLP gyro bias learns slow turns as bias while driving (2026-12-12 evening logs:
+# vertical bias -0.14 -> -5.9 dps); learn the bias at confirmed stops instead
+GYRO_BIAS_TAU_S = 5.0
+# fix "rough": no AHRS tilt correction while the accelerometer 2 s std exceeds this (rough road)
+AHRS_ROUGH_ACC_STD = 0.5
+# fix "still": stationary detector from the 2026-12-12 evening logs (engine idling: acc std p90
+# 0.10-0.15 at stops; gyro norm p97 0.35-0.45 at stops, p1 0.25-0.29 moving)
+STILL2_ACC_STD, STILL2_GYRO_DPS, STILL2_GYRO_DPS_NO_GNSS = 0.20, 0.5, 0.4
+MOUNT_CORR = None           # --mount-corr roll,pitch,yaw (deg): extra rotation of the vehicle frame
+
+
+def mount_corr_matrix(roll, pitch, yaw):
+    """Rotation applied to vehicle-frame vectors: v' = D v (small mount correction)."""
+    cr, sr, cp, sp, cy, sy = (math.cos(roll * D2R), math.sin(roll * D2R), math.cos(pitch * D2R),
+                              math.sin(pitch * D2R), math.cos(yaw * D2R), math.sin(yaw * D2R))
+    Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+    Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
+    Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+    return Rz @ Ry @ Rx
 
 
 # =============================================================== input
@@ -109,6 +134,16 @@ def mount_from_frames(f: pd.DataFrame) -> np.ndarray:
     return u @ np.diag([1, 1, d]) @ vt
 
 
+def log_has_new_driver(nav: pd.DataFrame) -> bool:
+    """Logs from the fixed GNSS driver (2026-12-12 evening on): within an epoch the RMC row brings
+    the velocity and the GGA row the position, so a fresh row changes one or the other."""
+    g = nav[nav["gnss_fresh"] == 1]
+    pos_ch = (g.gnss_E.diff() != 0) | (g.gnss_N.diff() != 0)
+    vel_ch = (g.gnss_speed_mps.diff() != 0) | (g.course_deg.diff() != 0)
+    moving = g.gnss_speed_mps > 2
+    return bool(((vel_ch & ~pos_ch) & moving).sum() > 0.3 * moving.sum())
+
+
 def gnss_measurements(nav: pd.DataFrame, fix_gnss: bool, lat_pos: float, lat_vel: float) -> list[dict]:
     """GNSS measurements as the app's GNSS thread produced them (one per fresh navlog row).
 
@@ -120,12 +155,17 @@ def gnss_measurements(nav: pd.DataFrame, fix_gnss: bool, lat_pos: float, lat_vel
     rows = g[["time_s", "gnss_fix", "gnss_E", "gnss_N", "lat_deg", "lon_deg", "gnss_speed_mps",
               "course_deg", "hdop"]].to_numpy(float)
     out, prev = [], None
+    new_driver = log_has_new_driver(nav)
     for k, (t, fix, e, n, lat, lon, spd, crs, hdop) in enumerate(rows):
         m = dict(t_arr=t, t=t - lat_pos, t_pos=t - lat_pos, t_vel=t - lat_vel, have_fix=int(fix) == 1, e=e, n=n, lat=lat, lon=lon,
                  speed=spd, course=crs, hdop=hdop, course_valid=spd >= GNSS_COURSE_SPEED_MIN)
         new_vel = prev is None or spd != prev["speed"] or crs != prev["course"] or t - prev["t_arr"] > 0.5
         second_of_epoch = prev is not None and t - prev["t_arr"] < 0.5
-        if not fix_gnss:
+        if new_driver:              # logged with the fixed driver: rows are what it delivered
+            pos_ch = prev is None or e != prev["e"] or n != prev["n"]
+            vel_ch = prev is None or spd != prev["speed"] or crs != prev["course"]
+            m["pos_fresh"], m["vel_fresh"] = pos_ch or not vel_ch, vel_ch or not pos_ch
+        elif not fix_gnss:
             m["pos_fresh"], m["vel_fresh"] = True, new_vel
         else:
             # fixed driver: the second update of an epoch is the GGA position; the first (RMC)
@@ -387,6 +427,9 @@ def run(frames, nav, fixes, outage, t_start):
                                               "delay" in fixes)
     fix_rawacc = "rawacc" in fixes
     fix_reacq, fix_vlimit = "reacq" in fixes, "vlimit" in fixes
+    fix_bias, fix_recent = "bias" in fixes, "recent" in fixes
+    fix_ahrsdr = "ahrsdr" in fixes
+    fix_rough, fix_still = "rough" in fixes, "still" in fixes
     R_bv = mount_from_frames(frames[frames.t > t_start])
     lat_pos, lat_vel = (GNSS_LAT_POS_S, GNSS_LAT_VEL_S) if fix_delay else (GNSS_LATENCY_S, GNSS_LATENCY_S)
     meas = gnss_measurements(nav, fix_gnss, lat_pos, lat_vel)
@@ -423,7 +466,14 @@ def run(frames, nav, fixes, outage, t_start):
     acc_std = f[["acc_std_x", "acc_std_y", "acc_std_z"]].max(axis=1).to_numpy(float)
     gyro_norm = f["gyro_norm_filt_dps"].to_numpy(float)
     bump = (f["flags"].to_numpy(int) >> 4) & 1
-    g_ref = 9.211
+    rest = gyro_norm < 0.5
+    g_ref = float(np.median(np.linalg.norm(acc_v[rest], axis=1))) if rest.sum() > 100 else 9.80665
+    if MOUNT_CORR is not None:                      # extra mount rotation (vehicle frame), deg roll,pitch,yaw
+        D = mount_corr_matrix(*MOUNT_CORR)
+        acc_v = acc_v @ D.T
+        R_bv = D @ R_bv
+    gbias_own = None                                # fix "bias": gyro bias learnt at confirmed stops only
+    was_still = False
 
     ahrs = Mahony(AHRS_KP, AHRS_KI)
     nav_f = DrNav(fix_ekf)
@@ -436,19 +486,31 @@ def run(frames, nav, fixes, outage, t_start):
     v_gnss_prev = None
     a_long = 0.0
     used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0)
-    lat0, lon0 = 12.8066282, 77.7168558
     a_, e2 = 6378137.0, 6.69437999014e-3
-    s_ = math.sin(lat0 * D2R); w_ = math.sqrt(1 - e2 * s_ * s_)
-    mlat, mlon = a_ * (1 - e2) / w_ ** 3, a_ / w_ * math.cos(lat0 * D2R)
+    gg = nav[(nav.gnss_fresh == 1) & np.isfinite(nav.gnss_E) & np.isfinite(nav.lat_deg)]
+    lat_r = float(gg.lat_deg.iloc[0])
+    s_ = math.sin(lat_r * D2R); w_ = math.sqrt(1 - e2 * s_ * s_)
+    mlat, mlon = a_ * (1 - e2) / w_ ** 3, a_ / w_ * math.cos(lat_r * D2R)
+    lat0 = float(np.median(gg.lat_deg - gg.gnss_N / mlat * R2D))       # ENU origin of the log
+    lon0 = float(np.median(gg.lon_deg - gg.gnss_E / mlon * R2D))
 
     for k in range(len(f)):
         t = t_arr[k]
         dt = 0.0 if t_prev is None else t - t_prev
         t_prev = t
-        wv = R_bv @ g_raw[k] - gb[k]
+        if fix_bias:
+            w_raw = R_bv @ g_raw[k]
+            if gbias_own is None:
+                gbias_own = gb[k].copy()            # SFLP bias while parked at power-up
+            elif was_still and dt > 0:
+                gbias_own += min(dt / GYRO_BIAS_TAU_S, 1.0) * (w_raw - gbias_own)
+            wv = w_raw - gbias_own
+        else:
+            wv = R_bv @ g_raw[k] - gb[k]
         a = acc_v[k]
         # ---- AHRS ----
-        gnss_recent = G["last"] is not None and t - G["last"]["t"] < 2.0 and G["last"]["reject"] == 0
+        gnss_recent = (G["last"] is not None and t - (G["last"]["t_arr"] if fix_recent else G["last"]["t"]) < 2.0
+                       and G["last"]["reject"] == 0)
         acc_ahrs, kp = a, AHRS_KP
         if fix_ahrs:
             spd = G["last"]["speed"] if (gnss_recent and not fix_delay) else abs(nav_f.x[V])
@@ -461,12 +523,19 @@ def run(frames, nav, fixes, outage, t_start):
             acc_ahrs = a - np.array([al, spd * wv[2], 0.0])
             if spd > AHRS_MOVING_SPEED:
                 kp = AHRS_KP_MOVING
+        if (fix_ahrsdr and nav_f.aligned and G["t_last_used"] > 0 and t - G["t_last_used"] >= GNSS_TIMEOUT_S
+                and abs(nav_f.x[V]) > AHRS_MOVING_SPEED):
+            acc_ok_dr = False                         # DR: tilt from the gyro only, error held at the outage start
+        else:
+            acc_ok_dr = True
         acc_ok = abs(np.linalg.norm(acc_ahrs) - g_ref) < AHRS_ACC_TOL * g_ref and not bump[k]
+        if fix_rough and acc_std[k] > AHRS_ROUGH_ACC_STD:
+            acc_ok = False                            # rough road: the accelerometer is no tilt reference
         if not ahrs.initialized:
             if acc_ok:
                 ahrs.init_from_accel(a)
         elif 0 < dt <= 0.05:
-            ahrs.update(wv, acc_ahrs, dt, acc_ok, kp)
+            ahrs.update(wv, acc_ahrs, dt, acc_ok and acc_ok_dr, kp)
             if fix_ahrs and gyro_norm[k] < 2.0 and abs(np.linalg.norm(a) - g_ref) < 0.03 * g_ref:
                 R = quat_to_mat(ahrs.q)
                 if angle_deg(a, R[2]) > AHRS_REINIT_TILT_DEG:     # attitude lost: restart from gravity
@@ -479,7 +548,11 @@ def run(frames, nav, fixes, outage, t_start):
         a_fwd = a[0] if fix_rawacc else a_lvl[0]      # rawacc: gravity leak left to the EKF's ba
         w_up = R[2] @ wv
         # ---- stationary detector ----
-        imu_still = gyro_norm[k] < STILL_GYRO_DPS and acc_std[k] < (STILL_ACC_STD if gnss_recent else STILL_ACC_STD_NO_GNSS)
+        if fix_still:
+            imu_still = (gyro_norm[k] < (STILL2_GYRO_DPS if gnss_recent else STILL2_GYRO_DPS_NO_GNSS)
+                         and acc_std[k] < STILL2_ACC_STD)
+        else:
+            imu_still = gyro_norm[k] < STILL_GYRO_DPS and acc_std[k] < (STILL_ACC_STD if gnss_recent else STILL_ACC_STD_NO_GNSS)
         gnss_slow = not gnss_recent or G["last"]["speed"] < STILL_GNSS_SPEED
         if imu_still and gnss_slow:
             if still_since < 0:
@@ -487,6 +560,7 @@ def run(frames, nav, fixes, outage, t_start):
         else:
             still_since = -1.0
         still = still_since >= 0 and t - still_since >= STILL_HOLD_S
+        was_still = still
         # ---- navigation ----
         nav_f.predict(a_fwd, w_up, dt)
         hist_t.append(t); hist_x.append(nav_f.x[[PE, PN, V, PSI]].copy())
@@ -538,6 +612,7 @@ def run(frames, nav, fixes, outage, t_start):
                 xb = nav_f.x.copy()
                 r, nis = nav_f.update_pos(e, n, sig)
                 shift_hist(xb)
+                used["nis_pos"] = nis
                 if r == APPLIED:
                     used["pos"] = 1; G["t_last_used"] = t
                 if r == REANCHORED and nav_f.aligned:
@@ -601,10 +676,10 @@ def run(frames, nav, fixes, outage, t_start):
                 hdop=gm["hdop"] if gm else np.nan, gnss_E=gm["e"] if gm else np.nan, gnss_N=gm["n"] if gm else np.nan,
                 err_E=eE, err_N=eN, err_H=math.hypot(eE, eN) if ok else np.nan,
                 gnss_reject=used["reject"], gnss_used_pos=used["pos"], gnss_used_vel=used["vel"],
-                snap_applied=used["snap"], reacq_active=used["reacq"],
+                snap_applied=used["snap"], reacq_active=used["reacq"], nis_pos=used.get("nis_pos", np.nan),
                 outage_s=(t - G["t_last_used"]) if nav_f.aligned and G["t_last_used"] > 0 else 0.0,
                 outage_sim=int(sim), zupt_active=int(zupt_now or still), a_fwd_mps2=a_fwd, w_up_dps=w_up * R2D))
-            used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0)
+            used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0, nis_pos=used.get("nis_pos", np.nan))
     out = pd.DataFrame(rows)
     out.attrs.update(reanchors=nav_f.n_reanchor, realigns=nav_f.n_realign, held=G["n_held"])
     return out
@@ -671,7 +746,8 @@ def metrics(rep: pd.DataFrame, nav: pd.DataFrame, t_start: float, ref_lat: float
     out["reacq_held"] = rep.attrs.get("held", 0)
     # a_fwd vs GNSS acceleration (5 s windows)
     gg = nav[nav.gnss_fresh == 1]
-    gt, gv = gg.time_s.to_numpy(), gg.gnss_speed_mps.to_numpy()
+    gg = gg[(gg.gnss_speed_mps.diff() != 0) | (gg.course_deg.diff() != 0)]
+    gt, gv = gg.time_s.to_numpy() - GNSS_LAT_VEL_S, gg.gnss_speed_mps.to_numpy()   # measurement time
     keep = np.r_[True, np.diff(gt) > 0.5]
     gt, gv = gt[keep], gv[keep]
     I = np.cumsum(rep.a_fwd_mps2.to_numpy() * np.r_[0, np.diff(rep.time_s)])
@@ -695,9 +771,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("navlog", type=Path)
     ap.add_argument("--imu", type=Path, default=None, help="imuframes .bin (default: from the navlog name)")
-    ap.add_argument("--fixes", default="gnss,delay,ahrs,ekf,reacq,vlimit")
+    ap.add_argument("--fixes", default="gnss,delay,ahrs,ekf,reacq,vlimit,bias,recent,still")
     ap.add_argument("--outage-test", default=None, help="P,L: ignore GNSS for L s every P s")
-    ap.add_argument("--start", type=float, default=None, help="replay start (s from log start; default: after mount cal)")
+    ap.add_argument("--start", type=float, default=None,
+                    help="replay start (s from log start; default: after a short mount cal, else 6 s)")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--kp-moving", type=float, default=AHRS_KP_MOVING, help="AHRS kp while moving (fix ahrs)")
     ap.add_argument("--ki", type=float, default=AHRS_KI, help="AHRS ki")
@@ -705,6 +782,8 @@ def main() -> int:
     ap.add_argument("--lat-pos", type=float, default=GNSS_LAT_POS_S, help="GNSS position latency, s (fix delay)")
     ap.add_argument("--lat-vel", type=float, default=GNSS_LAT_VEL_S, help="GNSS velocity latency, s (fix delay)")
     ap.add_argument("--along", default=AHRS_ALONG, choices=["ekf", "gnss", "none"])
+    ap.add_argument("--rough-std", type=float, default=AHRS_ROUGH_ACC_STD, help="fix rough: accel std limit")
+    ap.add_argument("--mount-corr", default=None, help="roll,pitch,yaw deg: extra mount rotation to try")
     ap.add_argument("--reacq-n", type=int, default=GNSS_REACQ_N, help="good fixes in a row to leave DR (fix reacq)")
     ap.add_argument("--reacq-hdop", type=float, default=GNSS_REACQ_HDOP, help="max HDOP of a good fix (fix reacq)")
     ap.add_argument("--vmax-margin", type=float, default=DR_VMAX_MARGIN, help="DR speed limit above the last GNSS speed, m/s")
@@ -717,6 +796,9 @@ def main() -> int:
                      GNSS_LAT_VEL_S=args.lat_vel, AHRS_ALONG=args.along,
                      GNSS_REACQ_N=args.reacq_n, GNSS_REACQ_HDOP=args.reacq_hdop, DR_VMAX_MARGIN=args.vmax_margin,
                      DR_VMAX_RATE=args.vmax_rate, DR_VMIN=args.vmin)
+    globals()["AHRS_ROUGH_ACC_STD"] = args.rough_std
+    if args.mount_corr:
+        globals()["MOUNT_CORR"] = tuple(float(x) for x in args.mount_corr.split(","))
     if args.no_reinit:
         globals()["AHRS_REINIT_TILT_DEG"] = 999.0
 
@@ -727,8 +809,11 @@ def main() -> int:
     if args.start is not None:
         t_start = t0 + args.start
     else:
+        # after a mount calibration done at the start; a calibration that ran on while driving
+        # (2026-12-12 18-58-45: 15 min until its timeout) changed nothing, so start at the log start
         mc = nav[nav.get("mountcal_step", pd.Series(0, index=nav.index)) > 0]
-        t_start = (mc.time_s.max() + 1.0) if len(mc) else t0
+        short_cal = len(mc) and mc.time_s.max() - mc.time_s.min() < 120.0
+        t_start = (mc.time_s.max() + 1.0) if short_cal else t0 + 6.0
     fixes = set() if args.fixes == "none" else set(args.fixes.split(","))
     outage = tuple(int(x) for x in args.outage_test.split(",")) if args.outage_test else None
     rep = run(frames, nav, fixes, outage, t_start)
