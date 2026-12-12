@@ -90,6 +90,11 @@ typedef struct {
     bool     motion_valid;
     float    motion_speed_mps;
     float    kp_moving;
+
+    /* Gyro bias supplied by the caller (imu_fusion_set_gyro_bias), vehicle frame,
+     * rad/s. Used instead of the SFLP bias when set. */
+    bool     ext_bias_valid;
+    float    ext_bias_rps[3];
 } imu_fusion_t;
 
 typedef struct {
@@ -132,6 +137,15 @@ void imu_fusion_set_mount(imu_fusion_t *f, float mount_R_bv[3][3]);
  * the plain AHRS (bench, streamer). */
 #define IMU_AHRS_MOVING_SPEED 1.0f
 void imu_fusion_set_motion(imu_fusion_t *f, float speed_mps, float kp_moving);
+
+/* Optional: gyro bias (vehicle frame, rad/s) to remove from the raw gyro, in
+ * place of the SFLP bias. The SFLP bias is accurate while the board stays still,
+ * but in a vehicle it takes slow turns for bias: on the 2026-12-12 evening drives
+ * its vertical component went from -0.14 to -5.9 dps (the true bias at every stop
+ * stayed -0.05..-0.18 dps) and it hid a third of a 172 deg turn. The DR app learns
+ * the bias at confirmed stops and passes it here. NULL returns to the SFLP bias.
+ * gbias_sflp_dps in the output stays the SFLP value (diagnostics). */
+void imu_fusion_set_gyro_bias(imu_fusion_t *f, const float bias_vehicle_rps[3]);
 
 void imu_fusion_update(imu_fusion_t *f,
                        const imu_sflp_input_t *in,

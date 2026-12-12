@@ -10,7 +10,7 @@ It uses the IMU chain that was proven on the bench with `test_app/imu_streamer` 
 ```
 mpu6050_char.ko   HW FIFO (no lost samples), reconstructed sample times, SFLP gyro bias
    └ imu_core     accel scale, sensor→vehicle mount, boot gyro cal, median + LPF      test_app/imu_core.c
-   └ imu_fusion   Mahony AHRS with the live SFLP gyro bias, gravity removal            test_app/imu_fusion.c
+   └ imu_fusion   Mahony AHRS (gyro bias learnt at stops), gravity removal             test_app/imu_fusion.c
    └ dr_nav       vehicle EKF: position, speed, heading, yaw-rate bias, accel bias,    dr_nav.c
                   yaw-rate scale; GNSS position/velocity, ZUPT + ZARU at stops
 neo6m_gnss_serdev.ko → GNSS thread (v2 ioctl, freshness by sequence counter, validation)
@@ -114,8 +114,12 @@ To run it by hand instead: `sudo systemctl stop dr_app; sudo ./load_dr_stack.sh 
 ## 5. Calibration
 
 ### Automatic, every drive (nothing to do)
-- **Gyro bias**: the live SFLP estimate (tracks temperature), plus **ZARU at every stop**, plus GNSS
-  heading while moving. The boot calibration (`imu_calibration.bin`) is the fallback.
+- **Gyro bias**: taken from the SFLP (or the boot calibration) once at power-up, then **learnt at every
+  confirmed stop** (5 s time constant), plus ZARU in the filter and GNSS heading while moving.
+  The live SFLP bias is no longer used while driving: on the 2026-12-12 evening drives it took slow
+  turns for bias (vertical axis −0.14 → −5.9 °/s; the true bias at every stop stayed −0.05…−0.18 °/s),
+  which bent every turn and made step 2 of the mount calibration read 120° for a real 172° turn.
+  The debug `status` line shows both (`gyro_bias_z=... (SFLP ...)`).
 - **Accelerometer**: the factory scale is used; gravity is removed with the measured |g|, so the
   board's 5 % scale error does not bias the forward acceleration. The forward-accel bias `ba` is
   estimated from GNSS speed.
@@ -137,6 +141,23 @@ This tells the app how the board sits in the vehicle (roll, pitch, yaw). It is s
    Not in reverse.
 6. LED **on for 3 s** = done and saved. Fast blinking for 3 s = failed (see the debug log); repeat
    from step 2. The whole procedure times out after 15 minutes.
+
+**From an ordinary drive (no manoeuvre; recommended for the yaw):** step 5 needs a firm pull-away
+that is easy to miss. Any drive with GNSS contains the same information hundreds of times: the
+forward acceleration from the GNSS speed must appear only on x, and the centripetal acceleration
+(speed × yaw rate) only on y. Copy `/home/sijeo/dr_vehicle/imu_mount.txt` from the Pi, then
+
+```bash
+python tools/mount_from_drive.py nav_logs/navlog_<a>.csv nav_logs/navlog_<b>.csv \
+       --mount-file imu_mount.txt --out imu_mount_new.txt
+```
+
+and copy `imu_mount_new.txt` back as `imu_mount.txt` (restart the app). Pool drives recorded with
+the same mount file. It prints the residual and its uncertainty: one 25-minute drive gives the
+yaw to about ±0.8°, two to ±0.6°; roll / pitch (with the accelerometer offset) to ±0.05°. The road
+slope is removed using the GNSS altitude. The 2026-12-12 evening drives gave roll +0.42°,
+pitch −1.46°, yaw −1.79° (`nav_logs/imu_mount_from_drives_2026-12-12.txt`, made without the
+original file, so to ~0.1°). Run steps 1–2 of the button procedure only if roll/pitch are far off.
 
 **Without a button:** over SSH, `touch /home/sijeo/dr_vehicle/START_MOUNT_CAL` starts the same
 procedure (then follow steps 3–6). Alternatively, start the app with `--mount-cal`.
@@ -259,8 +280,10 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | never leaves "short flash" | no GNSS fix (antenna, sky view), or the vehicle has not exceeded 15 km/h yet |
 | `fifo_overrun` / `driver_dropped` rising | I²C not at 400 kHz; or keep `--sflp-mask 4` (default) |
 | heading wrong by ~180° after reversing out at start | heading came from the saved state but the vehicle was moved while off; it corrects at the first drive > 15 km/h |
-| mount calibration fails "forward acceleration too small" | pull away more firmly, in a straight line, within 4 s of moving off |
-| mount calibration never leaves step 2 | the turn was not 150–210°, or the vehicle was not still for 5 s; short-press to skip |
+| mount calibration fails "forward acceleration too small" | pull away more firmly, in a straight line, within 4 s of moving off; or skip it and use `tools/mount_from_drive.py` (section 5) |
+| mount calibration never leaves step 2 | the turn was not 150–210°, or the vehicle was not still for 5 s; short-press to skip. Before the gyro-bias change the SFLP bias made real 172° turns read 120° |
+| turns too small/large in NAV_DR, `bg` swinging ±10 °/min | gyro bias: compare `gyro_bias_z` with the SFLP value in the `status` line; the bias is learnt only at stops, so stop now and then |
+| GNSS fixes arrive every ~1.12 s, latency 1.75–3 s | the receiver produces more NMEA than the UART carries and falls behind (it drops ~1 epoch in 9). Raise the baud rate or switch off GSV/GSA/GLL/VTG on the receiver; then re-measure the latency with `plot_dr_log.py` |
 | many `GNSS reject: pos_jump` | multipath (buildings); expected occasionally; DR bridges them |
 | `snap_applied` repeating | DR and GNSS disagree persistently: check the mount calibration, or GNSS latency (`--gnss-latency`, `--gnss-vel-latency`; compare with the estimate `tools/plot_dr_log.py` prints) |
 | button does nothing | pull-up missing (`gpio=26=ip,pu`), wrong pin, or kernel ≥ 6.6 needs `--gpio-base 512` |
@@ -274,7 +297,9 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | GNSS validation limits | `GNSS_*` / `MAX_GNSS_*` defines at the top of the app |
 | leaving DR | `GNSS_REACQ_N` (3) fixes in a row with HDOP ≤ `GNSS_REACQ_HDOP` (3.0) and none rejected before GNSS is used again; debug log `GNSS re-acquired after ...` |
 | DR speed bound | while in NAV_DR the speed is held within [`DR_VMIN` −2, last GNSS speed + `DR_VMAX_MARGIN` 5] m/s; without it the integrated speed runs away within a minute. A drive that speeds up a lot during a long outage is under-estimated |
-| AHRS gains | `ahrs_kp` / `ahrs_ki` in `main()` (0.3 / 0: vehicle, bias from SFLP); `ahrs_kp_moving` 0.1 above 1 m/s, with the centripetal acceleration removed from the gravity reference |
+| AHRS gains | `ahrs_kp` / `ahrs_ki` in `main()` (0.3 / 0); `ahrs_kp_moving` 0.05 above 1 m/s (best of 0.02–0.1 on the 2026-12-12 drives), with the centripetal acceleration removed from the gravity reference |
+| stationary detection | `STILL_*`: accel 2 s std < 0.20 m/s², gyro < 0.5 °/s (0.4 without GNSS), held 1 s, and GNSS speed < 0.3 m/s when GNSS is recent (engine idling: accel std p90 0.10–0.15 at stops) |
+| gyro bias learning | `GYRO_BIAS_TAU_S` (5 s) at confirmed stops |
 
 Known limits: planar navigation (altitude is logged from GNSS only); no wheel-speed input; no GNSS
 lever-arm correction (mount the antenna above the IMU if possible); the SFLP attitude is not used

@@ -242,6 +242,11 @@ static void sflp_convention_check(imu_fusion_t *f, const float q_s[4], const flo
     }
 }
 
+void imu_fusion_set_gyro_bias(imu_fusion_t *f, const float bias_vehicle_rps[3]) {
+    f->ext_bias_valid = bias_vehicle_rps != NULL;
+    if (bias_vehicle_rps) memcpy(f->ext_bias_rps, bias_vehicle_rps, sizeof(f->ext_bias_rps));
+}
+
 void imu_fusion_update(imu_fusion_t *f, const imu_sflp_input_t *in, const imu_output_t *core,
                        float g_ref, imu_fusion_output_t *out) {
     static const float ez[3] = { 0.0f, 0.0f, 1.0f };
@@ -290,6 +295,11 @@ void imu_fusion_update(imu_fusion_t *f, const imu_sflp_input_t *in, const imu_ou
         mat_mul_vec(f->mount_R_bv, g_s, gyro_ahrs);
         have_gbias = true;
         out->flags |= IMU_FF_AHRS_SFLP_BIAS;
+    }
+    if (f->ext_bias_valid) {           /* caller's bias (learnt at stops) replaces the SFLP one */
+        mat_mul_vec(f->mount_R_bv, core->gyro_sensor_raw_rps, gyro_ahrs);
+        for (i = 0; i < 3; i++) gyro_ahrs[i] -= f->ext_bias_rps[i];
+        have_gbias = true;
     }
     if (!have_gbias)
         memcpy(gyro_ahrs, core->gyro_vehicle_unfiltered_rps, sizeof(gyro_ahrs));

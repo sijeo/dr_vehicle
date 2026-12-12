@@ -91,9 +91,14 @@
 #define DR_VLIMIT_SIGMA        0.3     /* m/s: strength of that bound */
 
 /* Stationary detection (vehicle, engine may be idling) */
-#define STILL_GYRO_DPS         1.0     /* filtered |gyro| */
+/* 2026-12-12 evening drives, engine idling at stops: accel 2 s std p90 0.10-0.15,
+ * gyro |w| p97 0.35-0.45 dps; moving: accel std p1 0.09, gyro p1 0.25-0.29 dps.
+ * The old no-GNSS limit (accel std 0.08) missed most stops during outages. */
+#define STILL_GYRO_DPS         0.5     /* filtered |gyro| */
+#define STILL_GYRO_DPS_NO_GNSS 0.4     /* tighter when GNSS cannot confirm speed ~0 */
 #define STILL_ACC_STD          0.20    /* m/s^2, 2 s window */
-#define STILL_ACC_STD_NO_GNSS  0.08    /* tighter when GNSS cannot confirm speed ~0 */
+#define STILL_ACC_STD_NO_GNSS  0.20
+#define GYRO_BIAS_TAU_S        5.0     /* gyro bias learnt at confirmed stops */
 #define STILL_GNSS_SPEED       0.30    /* m/s */
 #define STILL_HOLD_S           1.0
 
@@ -133,6 +138,7 @@ enum { MC_RES_NONE = 0, MC_RES_OK, MC_RES_FAIL };
 typedef struct {
     double t;                        /* CLOCK_BOOTTIME s of the position (latency removed) */
     double t_vel;                    /* CLOCK_BOOTTIME s of the speed/course (latency removed) */
+    double t_arr;                    /* CLOCK_BOOTTIME s when it was read */
     int pos_fresh, vel_fresh, have_fix;
     double lat, lon, alt, e, n;
     float speed, course_deg, hdop, r_scale;
@@ -418,8 +424,9 @@ static void *gnss_thread(void *arg) {
         }
         if (!m.pos_fresh && !m.vel_fresh) { usleep(20000); continue; }
 
-        m.t = boottime_s() - A->o.gnss_latency_s;
-        m.t_vel = boottime_s() - A->o.gnss_vel_latency_s;
+        m.t_arr = boottime_s();
+        m.t = m.t_arr - A->o.gnss_latency_s;
+        m.t_vel = m.t_arr - A->o.gnss_vel_latency_s;
         m.have_fix = f.have_fix;
         m.lat = f.lat_e7 * 1e-7; m.lon = f.lon_e7 * 1e-7; m.alt = f.alt_mm * 1e-3;
         m.speed = f.speed_mmps * 1e-3f;
@@ -731,6 +738,8 @@ static void *imu_thread(void *arg) {
     uint64_t last_t_ns = 0;
     double t_prev = 0, t_still_since = -1, t_nav_log = 0, t_imu_log = 0, t_flush = 0, t_state = 0, t_status = 0;
     double t_imu_ready = -1, still_w_sum = 0, t_gbias_since = -1;
+    float gb_v[3] = { 0.0f, 0.0f, 0.0f };     /* gyro bias, vehicle frame, rad/s (learnt at stops) */
+    bool gb_init = false, was_still = false;
     int still_w_n = 0, last_marker = 0;
     bool moved_since_start = false, zupt_now = false, zaru_now = false;
     uint8_t frame[IMU_WIRE_V2_FRAME_SIZE];
@@ -783,10 +792,40 @@ static void *imu_thread(void *arg) {
                                                                           : A->cfg.gravity_mps2;
         /* vehicle speed for the AHRS (centripetal compensation, lower gain while moving) */
         imu_fusion_set_motion(&A->fu, (float)fabs(A->nav.x[DR_V]), A->o.ahrs_kp_moving);
+        imu_fusion_set_gyro_bias(&A->fu, gb_init ? gb_v : NULL);
         imu_fusion_update(&A->fu, &sfi, &out, (float)g_ref, &fo);
         t = (double)last_t_ns * 1e-9;
         dt = t_prev > 0 ? t - t_prev : 0.0;
         t_prev = t;
+
+        /* Gyro bias. The SFLP estimate is used once, at power-up (parked); after
+         * that the bias is learnt only at confirmed stops: the SFLP learns slow
+         * turns as bias while driving (see imu_fusion_set_gyro_bias). */
+        {
+            float raw_v[3];
+            for (r = 0; r < 3; r++) {
+                raw_v[r] = 0.0f;
+                for (i = 0; i < 3; i++) raw_v[r] += A->pl.cfg.mount_R_bv[r][i] * out.gyro_sensor_raw_rps[i];
+            }
+            if (!gb_init && A->imu_ok) {         /* boot calibration or SFLP bias available */
+                for (r = 0; r < 3; r++)
+                    gb_v[r] = (fo.flags & IMU_FF_AHRS_SFLP_BIAS) ? fo.gbias_sflp_dps[r] * (float)D2R
+                                                                 : raw_v[r] - out.gyro_vehicle_unfiltered_rps[r];
+                gb_init = true;
+                dbg(A, "gyro bias from %s: %.3f %.3f %.3f dps (then learnt at stops)",
+                    (fo.flags & IMU_FF_AHRS_SFLP_BIAS) ? "SFLP" : "boot cal", gb_v[0] * R2D, gb_v[1] * R2D, gb_v[2] * R2D);
+            } else if (gb_init && was_still && dt > 0.0) {
+                float k = (float)fmin(dt / GYRO_BIAS_TAU_S, 1.0);
+                for (r = 0; r < 3; r++) gb_v[r] += k * (raw_v[r] - gb_v[r]);
+            }
+            if (gb_init) {
+                for (r = 0; r < 3; r++) wv[r] = raw_v[r] - gb_v[r];
+            } else if (fo.flags & IMU_FF_AHRS_SFLP_BIAS) {   /* before IMU ready (not navigating yet) */
+                for (r = 0; r < 3; r++) wv[r] = raw_v[r] - fo.gbias_sflp_dps[r] * (float)D2R;
+            } else {
+                memcpy(wv, out.gyro_vehicle_unfiltered_rps, sizeof(wv));
+            }
+        }
 
         /* IMU readiness: boot calibration done, or the live SFLP gyro bias for 5 s */
         if (fo.flags & IMU_FF_AHRS_SFLP_BIAS) { if (t_gbias_since < 0) t_gbias_since = t; }
@@ -798,15 +837,7 @@ static void *imu_thread(void *arg) {
             dbg(A, "IMU ready (%s), g_ref %.3f", out.cal_state == IMU_CAL_VALID ? "boot cal valid" : "SFLP gyro bias", g_ref);
         }
 
-        /* vertical yaw rate (SFLP-bias-corrected gyro, levelled by the AHRS) and level forward accel */
-        if (fo.flags & IMU_FF_AHRS_SFLP_BIAS) {
-            for (r = 0; r < 3; r++) {
-                wv[r] = -fo.gbias_sflp_dps[r] * (float)D2R;
-                for (i = 0; i < 3; i++) wv[r] += A->pl.cfg.mount_R_bv[r][i] * out.gyro_sensor_raw_rps[i];
-            }
-        } else {
-            memcpy(wv, out.gyro_vehicle_unfiltered_rps, sizeof(wv));
-        }
+        /* vertical yaw rate (bias-corrected gyro wv, levelled by the AHRS) and level forward accel */
         {
             float w = fo.q_ahrs[0], x = fo.q_ahrs[1], y = fo.q_ahrs[2], z = fo.q_ahrs[3];
             R[2][0] = 2 * (x * z - w * y); R[2][1] = 2 * (y * z + w * x); R[2][2] = 1 - 2 * (x * x + y * y);
@@ -816,14 +847,17 @@ static void *imu_thread(void *arg) {
 
         /* stationary detector */
         {
-            bool gnss_recent = G.have_last && (boottime_s() - G.last.t) < 2.0 && G.last.reject == 0;
+            /* by arrival time: with the measurement time (arrival - 1.75 s) a fix
+             * counted as recent for only ~0.25 s of each 1.1 s epoch */
+            bool gnss_recent = G.have_last && (boottime_s() - G.last.t_arr) < 2.0 && G.last.reject == 0;
             double acc_std = fmax(out.accel_std[0], fmax(out.accel_std[1], out.accel_std[2]));
-            bool imu_still = out.gyro_norm_filtered_rps * R2D < STILL_GYRO_DPS &&
+            bool imu_still = out.gyro_norm_filtered_rps * R2D < (gnss_recent ? STILL_GYRO_DPS : STILL_GYRO_DPS_NO_GNSS) &&
                              acc_std < (gnss_recent ? STILL_ACC_STD : STILL_ACC_STD_NO_GNSS);
             bool gnss_slow = !gnss_recent || G.last.speed < STILL_GNSS_SPEED;
             if (imu_still && gnss_slow) { if (t_still_since < 0) t_still_since = t; }
             else t_still_since = -1;
             still = t_still_since >= 0 && (t - t_still_since) >= STILL_HOLD_S;
+            was_still = still;
             if (!still && A->imu_ok && t_still_since < 0 && gnss_recent && G.last.speed > 1.0) moved_since_start = true;
             if (!still && A->imu_ok && !gnss_recent && fabs(a_fwd) > 1.0) moved_since_start = true;
         }
@@ -986,7 +1020,7 @@ static void *imu_thread(void *arg) {
         }
         if (M.step != MC_OFF)
             mc_update(A, &M, t, out.accel_vehicle_filtered, still, w_up * R2D, dt,
-                      G.have_last ? G.last.speed : 0.0, G.have_last && boottime_s() - G.last.t < 2.0);
+                      G.have_last ? G.last.speed : 0.0, G.have_last && boottime_s() - G.last.t_arr < 2.0);
 
         /* ---- outputs ---- */
         if (A->udp_sock >= 0) {
@@ -1049,10 +1083,12 @@ static void *imu_thread(void *arg) {
         }
         if (t - t_status >= 10.0) {
             t_status = t;
-            dbg(A, "status %s v=%.2f hdg=%.1f bg=%.4fdps ba=%.3f sig_pos=%.1fm AHRS r/p=%.1f/%.1f T=%.1fC drop=%u",
+            dbg(A, "status %s v=%.2f hdg=%.1f bg=%.4fdps ba=%.3f sig_pos=%.1fm AHRS r/p=%.1f/%.1f T=%.1fC drop=%u "
+                   "gyro_bias_z=%.3f (SFLP %.3f) dps",
                 mode_name[A->mode], A->nav.x[DR_V], fmod(450.0 - A->nav.x[DR_PSI] * R2D, 360.0),
                 A->nav.x[DR_BG] * R2D, A->nav.x[DR_BA], sqrt(A->nav.P[DR_PE][DR_PE]),
-                (double)fo.euler_ahrs_deg[0], (double)fo.euler_ahrs_deg[1], (double)fo.temp_c, fo.driver_dropped);
+                (double)fo.euler_ahrs_deg[0], (double)fo.euler_ahrs_deg[1], (double)fo.temp_c, fo.driver_dropped,
+                gb_v[2] * R2D, (double)fo.gbias_sflp_dps[2]);
         }
     }
 
@@ -1150,7 +1186,7 @@ int main(int argc, char **argv) {
     A->o.gnss_pos_sigma = 1.5; A->o.gnss_vel_sigma = 0.15;
     A->o.nav_log_hz = 10; A->o.imu_log_hz = 50;
     A->o.ahrs_kp = 0.3f; A->o.ahrs_ki = 0.0f;           /* vehicle: softer accel correction, bias from SFLP */
-    A->o.ahrs_kp_moving = 0.1f;                         /* while moving (2026-12-12 replay: best of 0.02-0.3) */
+    A->o.ahrs_kp_moving = 0.05f;                        /* while moving (2026-12-12 evening replays: best of 0.02-0.1) */
     A->udp_sock = -1;
     for (;;) {
         int c = getopt_long(argc, argv, "h", opts, NULL);
