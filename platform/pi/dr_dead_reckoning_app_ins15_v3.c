@@ -78,9 +78,17 @@
 #define MAX_GNSS_ACCEL_MPS2    8.0f
 #define MAX_GNSS_POS_JUMP_M    60.0
 #define GNSS_MAX_DT_S          5.0
+#define GNSS_MIN_EPOCH_S       0.9     /* 1 Hz receiver: jump test never divides by less */
+#define GNSS_HIST_S            6.0     /* EKF state history for delayed GNSS measurements */
+#define NAV_HIST_LEN           2048    /* > GNSS_HIST_S x 240 Hz */
 #define GNSS_COURSE_SPEED_MIN  3.0f    /* m/s: below this the course is not used */
 #define GNSS_ALIGN_SPEED       4.0f    /* m/s: heading initialised from the course above this */
 #define GNSS_TIMEOUT_S         2.0     /* no used GNSS for this long -> DR mode */
+#define GNSS_REACQ_N           3       /* after DR: good fixes in a row before GNSS is used again */
+#define GNSS_REACQ_HDOP        3.0f    /* a "good" fix for that: HDOP at most this, nothing rejected */
+#define DR_VMAX_MARGIN         5.0     /* m/s: DR speed held below the last GNSS speed + this */
+#define DR_VMIN               -2.0     /* m/s: and above this (slow reversing) */
+#define DR_VLIMIT_SIGMA        0.3     /* m/s: strength of that bound */
 
 /* Stationary detection (vehicle, engine may be idling) */
 #define STILL_GYRO_DPS         1.0     /* filtered |gyro| */
@@ -104,13 +112,13 @@ typedef struct {
     char mount_file[256], cal_file[256], state_file[256], trigger_file[256];
     int led_gpio, button_gpio, gpio_base;
     int gyro_fs_dps, sflp_mask;
-    double gnss_latency_s, gnss_pos_sigma, gnss_vel_sigma;
+    double gnss_latency_s, gnss_vel_latency_s, gnss_pos_sigma, gnss_vel_sigma;
     int nav_log_hz, imu_log_hz;
     const char *udp_host;
     int udp_port;
     int outage_period_s, outage_len_s;
     bool mount_cal_at_start, mount_frd;
-    float ahrs_kp, ahrs_ki;
+    float ahrs_kp, ahrs_ki, ahrs_kp_moving;
 } opts_t;
 
 /* =========================================================================
@@ -123,7 +131,8 @@ enum { MC_OFF = 0, MC_LEVEL, MC_TURN, MC_FORWARD };          /* LED shows the st
 enum { MC_RES_NONE = 0, MC_RES_OK, MC_RES_FAIL };
 
 typedef struct {
-    double t;                        /* CLOCK_BOOTTIME s of the measurement (latency removed) */
+    double t;                        /* CLOCK_BOOTTIME s of the position (latency removed) */
+    double t_vel;                    /* CLOCK_BOOTTIME s of the speed/course (latency removed) */
     int pos_fresh, vel_fresh, have_fix;
     double lat, lon, alt, e, n;
     float speed, course_deg, hdop, r_scale;
@@ -336,7 +345,13 @@ static int gnss_validate(const gnss_meas_t *prev, gnss_meas_t *cur) {
         double dt = cur->t - prev->t;
         if (dt > 0 && dt <= GNSS_MAX_DT_S) {
             double jump = hypot(cur->e - prev->e, cur->n - prev->n);
-            if (jump > MAX_GNSS_POS_JUMP_M || jump / dt > MAX_GNSS_SPEED_MPS) {
+            /* The same position again while moving is not a new measurement (old
+             * driver: the RMC repeated the previous epoch's GGA position). */
+            if (jump == 0.0 && cur->speed > 1.5f) cur->pos_fresh = 0;
+            /* Two sentences of one epoch arrive ~0.1 s apart: never divide a 1 s
+             * step by that (it rejected every fresh fix above 5.4 m/s). */
+            if (dt < GNSS_MIN_EPOCH_S) dt = GNSS_MIN_EPOCH_S;
+            if (cur->pos_fresh && (jump > MAX_GNSS_POS_JUMP_M || jump / dt > MAX_GNSS_SPEED_MPS)) {
                 snprintf(cur->reason, sizeof(cur->reason), "pos_jump %.1fm/%.2fs", jump, dt); return 6;
             }
             if (fabsf(cur->speed - prev->speed) / (float)dt > MAX_GNSS_ACCEL_MPS2) {
@@ -353,6 +368,7 @@ static void *gnss_thread(void *arg) {
     int fd = open(A->o.gnss_dev, O_RDONLY | O_CLOEXEC);
     uint32_t last_pos = 0, last_vel = 0, last_utc = 0xFFFFFFFFu;
     bool use_v2 = true, have_prev = false;
+    int last_fix = -1;
     gnss_meas_t prev;
     memset(&prev, 0, sizeof(prev));
     if (fd < 0) {
@@ -395,9 +411,15 @@ static void *gnss_thread(void *arg) {
             m.pos_fresh = m.vel_fresh = f1.have_fix && utc != last_utc;
             last_utc = utc;
         }
+        if ((int)f.have_fix != last_fix) {          /* fix loss is otherwise silent (no fresh data) */
+            if (last_fix >= 0) dbg(A, "GNSS fix %s (hdop %.1f)", f.have_fix ? "regained" : "LOST",
+                                   f.hdop_valid ? f.hdop_x100 * 0.01 : -1.0);
+            last_fix = f.have_fix;
+        }
         if (!m.pos_fresh && !m.vel_fresh) { usleep(20000); continue; }
 
         m.t = boottime_s() - A->o.gnss_latency_s;
+        m.t_vel = boottime_s() - A->o.gnss_vel_latency_s;
         m.have_fix = f.have_fix;
         m.lat = f.lat_e7 * 1e-7; m.lon = f.lon_e7 * 1e-7; m.alt = f.alt_mm * 1e-3;
         m.speed = f.speed_mmps * 1e-3f;
@@ -632,6 +654,10 @@ typedef struct {
     gnss_meas_t last;
     bool have_last;
     double t_last_used;
+    int good_run;          /* fresh GNSS positions in a row with HDOP <= GNSS_REACQ_HDOP, none rejected */
+    int reacq;             /* a fix was held back since the last log row (waiting for good_run) */
+    double v_ref;          /* last GNSS speed used (NAN: none yet): DR speed bound */
+    double t_vlim;
 } gnss_status_t;
 
 static void handle_udp_ctl(app_t *A) {
@@ -653,6 +679,49 @@ static void handle_udp_ctl(app_t *A) {
     sendto(A->udp_sock, reply, strlen(reply), 0, (struct sockaddr *)&from, fl);
 }
 
+/* ---- EKF state history for delayed GNSS measurements ----
+ * On the 2026-12-12 vehicle log the GNSS position arrived ~1.75 s and the
+ * speed/course ~3 s after the motion (cross-correlation with the IMU). A GNSS
+ * measurement is compared with the state at its own time; the innovation is then
+ * applied to the current state. Every correction is also added to the stored
+ * states, so "now - then" stays pure propagation. Used by the IMU thread only. */
+typedef struct { double t, pe, pn, v, psi; } nav_hist_t;
+static nav_hist_t nav_hist[NAV_HIST_LEN];
+static int nav_hist_head, nav_hist_n;
+
+static void nav_hist_push(double t, const dr_nav_t *s) {
+    nav_hist_t *h = &nav_hist[nav_hist_head];
+    h->t = t; h->pe = s->x[DR_PE]; h->pn = s->x[DR_PN]; h->v = s->x[DR_V]; h->psi = s->x[DR_PSI];
+    nav_hist_head = (nav_hist_head + 1) % NAV_HIST_LEN;
+    if (nav_hist_n < NAV_HIST_LEN) nav_hist_n++;
+}
+
+/* State at time t (nearest stored sample, clamped to the oldest). 0 = no history. */
+static int nav_hist_at(double t, nav_hist_t *out) {
+    int k, best = -1;
+    double bd = 1e30;
+    for (k = 0; k < nav_hist_n; k++) {
+        const nav_hist_t *h = &nav_hist[(nav_hist_head - 1 - k + NAV_HIST_LEN) % NAV_HIST_LEN];
+        double d = fabs(h->t - t);
+        if (d < bd) { bd = d; best = (nav_hist_head - 1 - k + NAV_HIST_LEN) % NAV_HIST_LEN; }
+        if (h->t < t) break;                     /* newest first: past the target */
+    }
+    if (best < 0) return 0;
+    *out = nav_hist[best];
+    return 1;
+}
+
+static void nav_hist_shift(const double *x_before, const dr_nav_t *s) {
+    double de = s->x[DR_PE] - x_before[DR_PE], dn = s->x[DR_PN] - x_before[DR_PN];
+    double dv = s->x[DR_V] - x_before[DR_V], dp = dr_nav_wrap_pi(s->x[DR_PSI] - x_before[DR_PSI]);
+    int k;
+    if (de == 0.0 && dn == 0.0 && dv == 0.0 && dp == 0.0) return;
+    for (k = 0; k < nav_hist_n; k++) {
+        nav_hist_t *h = &nav_hist[k];
+        h->pe += de; h->pn += dn; h->v += dv; h->psi = dr_nav_wrap_pi(h->psi + dp);
+    }
+}
+
 static void *imu_thread(void *arg) {
     app_t *A = (app_t *)arg;
     dr_nav_cfg_t ncfg;
@@ -668,6 +737,8 @@ static void *imu_thread(void *arg) {
 
     memset(&M, 0, sizeof(M));
     memset(&G, 0, sizeof(G));
+    G.v_ref = NAN;
+    G.t_vlim = -1.0;
     dr_nav_default_cfg(&ncfg);
     dr_nav_init(&A->nav, &ncfg);
     if (saved.valid) {
@@ -710,6 +781,8 @@ static void *imu_thread(void *arg) {
         if (imu_pipeline_process(&A->pl, &raw, last_t_ns, &out) != 0) continue;
         g_ref = (A->pl.cal.valid && A->pl.cal.boot_acc_norm_mean > 1.0f) ? A->pl.cal.boot_acc_norm_mean
                                                                           : A->cfg.gravity_mps2;
+        /* vehicle speed for the AHRS (centripetal compensation, lower gain while moving) */
+        imu_fusion_set_motion(&A->fu, (float)fabs(A->nav.x[DR_V]), A->o.ahrs_kp_moving);
         imu_fusion_update(&A->fu, &sfi, &out, (float)g_ref, &fo);
         t = (double)last_t_ns * 1e-9;
         dt = t_prev > 0 ? t - t_prev : 0.0;
@@ -758,14 +831,20 @@ static void *imu_thread(void *arg) {
         /* ---- navigation ----
          * Always the real measurements, also when parked: the model removes
          * bg / ba, so a parked vehicle keeps its heading while ZARU/ZUPT tune them. */
-        if (A->imu_ok) dr_nav_predict(&A->nav, a_fwd, w_up, dt);
+        if (A->imu_ok) {
+            dr_nav_predict(&A->nav, a_fwd, w_up, dt);
+            nav_hist_push(t, &A->nav);
+        }
 
         zupt_now = zaru_now = false;
         if (A->imu_ok && still) {
             still_w_sum += w_up; still_w_n++;
             if (still_w_n >= (int)(A->cfg.sample_rate_hz / 10.0f)) {
+                double xb[DR_NX];
+                memcpy(xb, A->nav.x, sizeof(xb));
                 dr_nav_update_zupt(&A->nav);
                 dr_nav_update_zaru(&A->nav, still_w_sum / still_w_n);
+                nav_hist_shift(xb, &A->nav);
                 zupt_now = zaru_now = true;
                 still_w_sum = 0; still_w_n = 0;
             }
@@ -781,38 +860,82 @@ static void *imu_thread(void *arg) {
             if (A->gq_tail != A->gq_head) { m = A->gq[A->gq_tail]; A->gq_tail = (A->gq_tail + 1) % GQ_LEN; have = true; }
             pthread_mutex_unlock(&A->mtx);
             if (!have) break;
+            bool sim_out = A->o.outage_period_s > 0 && t_imu_ready > 0 &&
+                fmod(t - t_imu_ready, A->o.outage_period_s) > A->o.outage_period_s - A->o.outage_len_s;
             G.last = m; G.have_last = true; G.fresh = 1;
-            if (m.reject) { G.reject = 1; continue; }
-            if (A->o.outage_period_s > 0 && t_imu_ready > 0 &&
-                fmod(t - t_imu_ready, A->o.outage_period_s) > A->o.outage_period_s - A->o.outage_len_s) continue;
+            if (m.reject) {
+                G.reject = 1;
+                if (m.pos_fresh && !sim_out) G.good_run = 0;
+                continue;
+            }
+            if (sim_out) continue;
             if (!A->imu_ok) continue;
+            /* Leaving DR: GNSS is used again only after GNSS_REACQ_N good fixes in a
+             * row, so one marginal fix between rejected ones cannot pull the state
+             * (unknown HDOP, < 0, counts as good). */
+            if (m.pos_fresh) G.good_run = (m.hdop <= GNSS_REACQ_HDOP) ? G.good_run + 1 : 0;
+            if (A->nav.aligned && G.t_last_used > 0 && t - G.t_last_used >= GNSS_TIMEOUT_S) {
+                if (G.good_run < GNSS_REACQ_N) { G.reacq = 1; continue; }
+                if (m.pos_fresh && G.good_run == GNSS_REACQ_N)
+                    dbg(A, "GNSS re-acquired after %.1f s DR (%d good fixes, hdop %.1f)",
+                        t - G.t_last_used, G.good_run, (double)m.hdop);
+            }
             {
-                double lag = fmin(fmax(boottime_s() - m.t, 0.0), 1.0);
+                double lag = fmin(fmax(boottime_s() - m.t, 0.0), GNSS_HIST_S);
                 double v = A->nav.x[DR_V], psi = A->nav.x[DR_PSI];
                 double sig = A->o.gnss_pos_sigma * sqrt(m.r_scale), nis = 0;
+                double xb[DR_NX];
+                nav_hist_t h;
                 if (m.pos_fresh) {
                     double e = m.e, nn = m.n;
-                    if (A->nav.aligned) { e += v * cos(psi) * lag; nn += v * sin(psi) * lag; }
+                    if (A->nav.aligned) {
+                        if (nav_hist_at(m.t, &h)) { e += A->nav.x[DR_PE] - h.pe; nn += A->nav.x[DR_PN] - h.pn; }
+                        else { e += v * cos(psi) * lag; nn += v * sin(psi) * lag; }
+                    }
+                    memcpy(xb, A->nav.x, sizeof(xb));
                     r = dr_nav_update_pos(&A->nav, e, nn, sig, &nis);
+                    nav_hist_shift(xb, &A->nav);
                     G.nis_pos = nis;
                     if (r == DR_UPD_APPLIED) { G.used_pos = 1; G.t_last_used = t; }
                     if (r == DR_UPD_REANCHORED && A->nav.aligned) { G.snap = 1; G.t_last_used = t; dbg(A, "re-anchored to GNSS (NIS %.1f)", nis); }
                 }
                 if (m.vel_fresh) {
                     double psi_g = M_PI / 2.0 - m.course_deg * D2R;     /* compass course -> ENU heading */
-                    double ve = m.speed * cos(psi_g), vn = m.speed * sin(psi_g);
+                    double spd_g = m.speed, ve, vn;
+                    if (nav_hist_at(m.t_vel, &h)) {                   /* carry the late velocity to now */
+                        psi_g += dr_nav_wrap_pi(A->nav.x[DR_PSI] - h.psi);
+                        spd_g = fmax(spd_g + fabs(A->nav.x[DR_V]) - fabs(h.v), 0.0);
+                    }
+                    ve = spd_g * cos(psi_g); vn = spd_g * sin(psi_g);
+                    memcpy(xb, A->nav.x, sizeof(xb));
                     if (!A->nav.aligned && A->nav.positioned && m.course_valid && m.speed > GNSS_ALIGN_SPEED) {
-                        dr_nav_align(&A->nav, psi_g, m.speed, 3.0 * D2R, 0.3);
+                        dr_nav_align(&A->nav, psi_g, spd_g, 3.0 * D2R, 0.3);
                         dbg(A, "heading aligned from GNSS course %.1f deg at %.1f m/s", (double)m.course_deg, (double)m.speed);
                     } else if (A->nav.aligned) {
                         if (m.course_valid && m.speed > GNSS_COURSE_SPEED_MIN)
                             r = dr_nav_update_vel(&A->nav, ve, vn, A->o.gnss_vel_sigma, &nis), G.nis_vel = nis;
                         else
-                            r = dr_nav_update_speed(&A->nav, m.speed, A->o.gnss_vel_sigma);
-                        if (r == DR_UPD_APPLIED) { G.used_vel = 1; G.t_last_used = t; }
+                            r = dr_nav_update_speed(&A->nav, spd_g, A->o.gnss_vel_sigma);
+                        if (r == DR_UPD_APPLIED || r == DR_UPD_REALIGNED) { G.used_vel = 1; G.t_last_used = t; G.v_ref = spd_g; }
+                        if (r == DR_UPD_REALIGNED)
+                            dbg(A, "speed/heading re-aligned to GNSS velocity (%.1f m/s, course %.1f deg)",
+                                spd_g, (double)m.course_deg);
                     }
+                    nav_hist_shift(xb, &A->nav);
                 }
             }
+        }
+
+        /* Speed bound while dead-reckoning: without GNSS the speed is the integral of
+         * a_fwd and runs away within a minute (38 m/s after 3.5 min on the
+         * 2026-12-12 log). Hold it in [DR_VMIN, last GNSS speed + DR_VMAX_MARGIN]. */
+        if (A->imu_ok && A->nav.aligned && isfinite(G.v_ref) && G.t_last_used > 0 &&
+            t - G.t_last_used >= GNSS_TIMEOUT_S && t - G.t_vlim >= 0.1) {
+            double xb[DR_NX];
+            G.t_vlim = t;
+            memcpy(xb, A->nav.x, sizeof(xb));
+            if (dr_nav_limit_speed(&A->nav, DR_VMIN, G.v_ref + DR_VMAX_MARGIN, DR_VLIMIT_SIGMA))
+                nav_hist_shift(xb, &A->nav);
         }
 
         /* heading from the saved state when the vehicle has not moved since power-up */
@@ -905,12 +1028,12 @@ static void *imu_thread(void *arg) {
                 G.have_last ? (double)gm->course_deg : NAN, G.have_last ? (double)gm->hdop : NAN,
                 G.have_last ? gm->e : NAN, G.have_last ? gm->n : NAN,
                 eE, eN, eH, G.reject, G.used_pos, G.used_vel, G.nis_pos, G.nis_vel,
-                G.snap, G.snap, outage, outage_sim ? 1 : 0, zupt_now || still, zaru_now || still,
+                G.snap, G.reacq, outage, outage_sim ? 1 : 0, zupt_now || still, zaru_now || still,
                 a_fwd, w_up * R2D, (double)fo.euler_ahrs_deg[0], (double)fo.euler_ahrs_deg[1],
                 (double)fo.euler_ahrs_deg[2], (double)fo.temp_c, (double)out.quality_score, (int)out.cal_state,
                 (fo.flags & IMU_FF_AHRS_SFLP_BIAS) ? 1 : 0, fo.driver_dropped,
                 (fo.flags & IMU_FF_FIFO_OVERRUN) ? 1 : 0, A->mc_step, last_marker);
-            G.fresh = G.reject = G.used_pos = G.used_vel = G.snap = 0;
+            G.fresh = G.reject = G.used_pos = G.used_vel = G.snap = G.reacq = 0;
         }
         if (t - t_flush >= 1.0) {
             t_flush = t;
@@ -983,7 +1106,8 @@ static void usage(const char *p) {
         "  --gpio-base N        0 (sysfs offset, e.g. 512 on kernel >= 6.6)\n"
         "  --gyro-fs DPS        500\n"
         "  --sflp-mask M        4 (SFLP gyro bias only)\n"
-        "  --gnss-latency S     0.10\n"
+        "  --gnss-latency S     1.75 (GNSS position latency)\n"
+        "  --gnss-vel-latency S 3.0 (GNSS speed/course latency)\n"
         "  --gnss-pos-sigma M   1.5\n"
         "  --gnss-vel-sigma MPS 0.15\n"
         "  --nav-log-hz N       10\n"
@@ -1011,6 +1135,7 @@ int main(int argc, char **argv) {
         { "nav-log-hz", required_argument, NULL, 13 }, { "imu-log-hz", required_argument, NULL, 14 },
         { "udp", required_argument, NULL, 15 }, { "outage-test", required_argument, NULL, 16 },
         { "mount-cal", no_argument, NULL, 17 }, { "mount", required_argument, NULL, 18 },
+        { "gnss-vel-latency", required_argument, NULL, 19 },
         { "help", no_argument, NULL, 'h' }, { NULL, 0, NULL, 0 }
     };
 
@@ -1019,9 +1144,13 @@ int main(int argc, char **argv) {
     A->o.base_dir = DEF_BASE_DIR; A->o.log_dir = DEF_LOG_DIR;
     A->o.led_gpio = DEF_LED_GPIO; A->o.button_gpio = DEF_BUTTON_GPIO;
     A->o.gyro_fs_dps = 500; A->o.sflp_mask = 4;
-    A->o.gnss_latency_s = 0.10; A->o.gnss_pos_sigma = 1.5; A->o.gnss_vel_sigma = 0.15;
+    /* GNSS latencies measured on the 2026-12-12 vehicle log (tools/plot_dr_log.py prints
+     * the estimate for every run; re-measure after changing the receiver's baud/messages) */
+    A->o.gnss_latency_s = 1.75; A->o.gnss_vel_latency_s = 3.0;
+    A->o.gnss_pos_sigma = 1.5; A->o.gnss_vel_sigma = 0.15;
     A->o.nav_log_hz = 10; A->o.imu_log_hz = 50;
     A->o.ahrs_kp = 0.3f; A->o.ahrs_ki = 0.0f;           /* vehicle: softer accel correction, bias from SFLP */
+    A->o.ahrs_kp_moving = 0.1f;                         /* while moving (2026-12-12 replay: best of 0.02-0.3) */
     A->udp_sock = -1;
     for (;;) {
         int c = getopt_long(argc, argv, "h", opts, NULL);
@@ -1052,6 +1181,7 @@ int main(int argc, char **argv) {
         case 16: if (sscanf(optarg, "%d,%d", &A->o.outage_period_s, &A->o.outage_len_s) != 2 ||
                      A->o.outage_len_s >= A->o.outage_period_s) { usage(argv[0]); return 2; } break;
         case 17: A->o.mount_cal_at_start = true; break;
+        case 19: A->o.gnss_vel_latency_s = atof(optarg); break;
         case 18: A->o.mount_frd = strcmp(optarg, "frd") == 0; break;
         default: usage(argv[0]); return c == 'h' ? 0 : 2;
         }

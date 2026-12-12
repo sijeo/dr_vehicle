@@ -53,6 +53,7 @@ static const unsigned int neo6m_baud_candidates[] = {
 };
 #define NEO6M_BAUD_CHECK_MS   2000   /* evaluate one candidate per period */
 #define NEO6M_BAUD_LOST_CHECKS 5     /* re-scan after 10 s without valid NMEA */
+#define NEO6M_GGA_TIMEOUT_MS  3000   /* no GGA fix this long -> RMC lat/lon used instead */
 
 /**
  * struct nmea_line - one completed NMEA sentence waiting to be parsed.
@@ -418,6 +419,12 @@ struct neo6m_priv {
     /* Last accepted RMC-A UTC epoch (hour*3600+min*60+sec).
      * Initialised to U32_MAX so the first valid RMC always triggers epoch_changed. */
     u32 last_utc_epoch;
+    /* Position source: GGA. On the 2026-12-12 vehicle log the RMC position was
+     * one epoch behind GGA (RMC(N) == GGA(N-1)), so each epoch produced a stale
+     * position followed 0.1 s later by the fresh one. RMC lat/lon is used only
+     * when no GGA with a fix arrived for NEO6M_GGA_TIMEOUT_MS. */
+    unsigned long last_gga_jiffies;
+    u32 last_gga_utc_ms;            /* GGA UTC time of day in ms, U32_MAX = none */
 
     /* Character device */
     dev_t devt;
@@ -590,6 +597,11 @@ static bool nmea_type_is(const char *sentence_id, const char *type)
     bool write_fix     = false;
     u32  new_utc_epoch = 0;
     u32  now;
+    bool gga_recent;
+    u32  saved_gga_utc_ms;
+    u32  new_gga_utc_ms = U32_MAX;
+    bool gga_epoch_changed = false;
+    bool gga_fix_seen = false;
 
     /* Per-call stat deltas — applied under lock at done: */
     u32 d_badcs   = 0;
@@ -623,6 +635,9 @@ static bool nmea_type_is(const char *sentence_id, const char *type)
     spin_lock_bh(&priv->lock);
     newfix           = priv->fix_v2;
     saved_utc_epoch  = priv->last_utc_epoch;
+    saved_gga_utc_ms = priv->last_gga_utc_ms;
+    gga_recent       = priv->last_gga_jiffies &&
+                       time_before(jiffies, priv->last_gga_jiffies + msecs_to_jiffies(NEO6M_GGA_TIMEOUT_MS));
     spin_unlock_bh(&priv->lock);
 
     /* Save pre-parse position/velocity for change detection */
@@ -665,9 +680,11 @@ static bool nmea_type_is(const char *sentence_id, const char *type)
                 bool lat_ok = nmea_latlon_to_e7(tok[3], tok[4], &lat_e7);
                 bool lon_ok = nmea_latlon_to_e7(tok[5], tok[6], &lon_e7);
                 if (lat_ok && lon_ok) {
-                    newfix.lat_e7 = lat_e7;
-                    newfix.lon_e7 = lon_e7;
-                    pos_updated = true;
+                    if (!gga_recent) {          /* GGA is the position source when present */
+                        newfix.lat_e7 = lat_e7;
+                        newfix.lon_e7 = lon_e7;
+                        pos_updated = true;
+                    }
                 } else {
                     d_llfail++;
                 }
@@ -722,6 +739,7 @@ static bool nmea_type_is(const char *sentence_id, const char *type)
                     newfix.lat_e7 = lat_e7;
                     newfix.lon_e7 = lon_e7;
                     pos_updated = true;
+                    gga_fix_seen = true;
                 } else {
                     d_llfail++;
                 }
@@ -753,6 +771,10 @@ static bool nmea_type_is(const char *sentence_id, const char *type)
                 newfix.utc_min    = clamp_t(int, mm, 0, 59);
                 newfix.utc_sec    = clamp_t(int, ss, 0, 60);
                 newfix.utc_millis = clamp_t(int, ms, 0, 999);
+                new_gga_utc_ms = (u32)(newfix.utc_hour * 3600000u + newfix.utc_min * 60000u +
+                                       newfix.utc_sec * 1000u + newfix.utc_millis);
+                if (new_gga_utc_ms != saved_gga_utc_ms)
+                    gga_epoch_changed = true;
             }
         } else {
             d_gga_nof = 1;
@@ -822,8 +844,11 @@ static bool nmea_type_is(const char *sentence_id, const char *type)
     newfix.nmea_seq++;
 
     /* pos_seq: fresh lat/lon when have_fix AND (values changed OR new epoch) */
+    /* One position per epoch: a GGA counts as new when its own UTC time changed
+     * (parked: same lat/lon, still a fresh measurement). */
     if (newfix.have_fix && pos_updated &&
-        (newfix.lat_e7 != old_lat_e7 || newfix.lon_e7 != old_lon_e7 || epoch_changed)) {
+        (newfix.lat_e7 != old_lat_e7 || newfix.lon_e7 != old_lon_e7 ||
+         (gga_fix_seen ? gga_epoch_changed : epoch_changed))) {
         newfix.pos_seq++;
         newfix.pos_monotonic_ms = now;
         newfix.pos_valid = 1;
@@ -870,6 +895,11 @@ done:
         priv->fix_v2 = newfix;
         if (epoch_changed)
             priv->last_utc_epoch = new_utc_epoch;
+        if (gga_fix_seen) {
+            priv->last_gga_jiffies = jiffies;
+            if (new_gga_utc_ms != U32_MAX)
+                priv->last_gga_utc_ms = new_gga_utc_ms;
+        }
     }
     spin_unlock_bh(&priv->lock);
 
@@ -1457,6 +1487,8 @@ static int neo6m_probe(struct serdev_device *serdev)
     p->fix_v2.heading_valid = false;
     p->fix_v2.hdop_valid    = false;
     p->last_utc_epoch = U32_MAX;   /* sentinel: first valid RMC-A triggers epoch_changed */
+    p->last_gga_utc_ms = U32_MAX;  /* sentinel: first GGA is a new epoch */
+    p->last_gga_jiffies = 0;
     spin_lock_init(&p->lock);
     INIT_LIST_HEAD(&p->parse_queue);
     spin_lock_init(&p->qlock);

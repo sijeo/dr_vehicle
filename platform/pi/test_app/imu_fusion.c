@@ -206,6 +206,12 @@ void imu_fusion_set_mount(imu_fusion_t *f, float mount_R_bv[3][3]) {
     imu_fusion_init(f, mount_R_bv, f->ahrs.kp, f->ahrs.ki);
 }
 
+void imu_fusion_set_motion(imu_fusion_t *f, float speed_mps, float kp_moving) {
+    f->motion_valid = isfinite(speed_mps) && speed_mps >= 0.0f;
+    f->motion_speed_mps = f->motion_valid ? speed_mps : 0.0f;
+    f->kp_moving = kp_moving;
+}
+
 /* Learn whether the SFLP quaternion maps sensor->world (direct) or the
  * inverse, by comparing both predictions of gravity against the
  * accelerometer while the IMU is still and visibly tilted. Level poses
@@ -292,8 +298,24 @@ void imu_fusion_update(imu_fusion_t *f, const imu_sflp_input_t *in, const imu_ou
     if (!f->ahrs.initialized) {
         if (acc_ok) mahony_init_from_accel(&f->ahrs, acc_v);
     } else if (dt > 0.0f) {
-        mahony_update(&f->ahrs, gyro_ahrs, acc_v, dt, acc_ok);
-        if (acc_ok) out->flags |= IMU_FF_ACCEL_TRUSTED;
+        /* Gravity reference: the accelerometer minus the known vehicle
+         * acceleration. Centripetal only (speed x yaw rate, FLU: +y for a left
+         * turn); a longitudinal term from the EKF speed feeds back on itself and
+         * made outages worse in the 2026-12-12 replay. The lower gain while moving
+         * limits what the remaining longitudinal acceleration can tilt. */
+        float acc_ahrs[3] = { acc_v[0], acc_v[1], acc_v[2] };
+        float kp = f->ahrs.kp;
+        bool ahrs_acc_ok = acc_ok;
+        if (f->motion_valid) {
+            acc_ahrs[1] -= f->motion_speed_mps * gyro_ahrs[2];
+            ahrs_acc_ok = fabsf(vnorm(acc_ahrs) - g_ref) < AHRS_ACC_TOL * g_ref &&
+                          !(core->quality_flags & IMU_QF_BUMP);
+            if (f->motion_speed_mps > IMU_AHRS_MOVING_SPEED && f->kp_moving > 0.0f)
+                f->ahrs.kp = f->kp_moving;
+        }
+        mahony_update(&f->ahrs, gyro_ahrs, acc_ahrs, dt, ahrs_acc_ok);
+        f->ahrs.kp = kp;
+        if (ahrs_acc_ok) out->flags |= IMU_FF_ACCEL_TRUSTED;
     }
     if (f->ahrs.initialized) {
         memcpy(out->q_ahrs, f->ahrs.q, sizeof(out->q_ahrs));

@@ -58,11 +58,14 @@ typedef struct {
     int positioned;          /* position initialised from GNSS */
     int aligned;             /* heading initialised */
     int pos_reject_run;
+    int vel_reject_run;
     unsigned n_reanchor;
+    unsigned n_realign;      /* speed/heading reset from GNSS velocity */
 } dr_nav_t;
 
 /* Return codes of the GNSS updates */
-enum { DR_UPD_APPLIED = 0, DR_UPD_REJECTED = 1, DR_UPD_REANCHORED = 2, DR_UPD_SKIPPED = 3 };
+enum { DR_UPD_APPLIED = 0, DR_UPD_REJECTED = 1, DR_UPD_REANCHORED = 2, DR_UPD_SKIPPED = 3,
+       DR_UPD_REALIGNED = 4 };
 
 void dr_nav_default_cfg(dr_nav_cfg_t *c);
 void dr_nav_init(dr_nav_t *s, const dr_nav_cfg_t *c);
@@ -77,8 +80,16 @@ void dr_nav_seed_biases(dr_nav_t *s, double bg, double ba, double sg);
 void dr_nav_predict(dr_nav_t *s, double a_fwd, double w_up, double dt);
 
 int dr_nav_update_pos(dr_nav_t *s, double e, double n, double sigma, double *nis);
+/* GNSS velocity. Two consecutive rejections (e.g. the speed state has the wrong
+ * sign, which this update cannot pull back through zero) re-align speed and
+ * heading to the GNSS velocity: DR_UPD_REALIGNED. */
 int dr_nav_update_vel(dr_nav_t *s, double ve, double vn, double sigma, double *nis);
+/* GNSS speed without a usable course. Above 1 m/s it is taken as forward speed
+ * (a road vehicle); below, the current sign is kept (slow reversing). */
 int dr_nav_update_speed(dr_nav_t *s, double speed, double sigma);
+/* Dead-reckoning speed bound: if v is outside [vmin, vmax], a speed measurement
+ * at the violated bound (sigma, m/s) is applied. Returns 1 if applied. */
+int dr_nav_limit_speed(dr_nav_t *s, double vmin, double vmax, double sigma);
 void dr_nav_update_zupt(dr_nav_t *s);
 void dr_nav_update_zaru(dr_nav_t *s, double w_up_still);
 

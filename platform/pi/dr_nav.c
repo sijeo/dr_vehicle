@@ -214,6 +214,10 @@ int dr_nav_update_pos(dr_nav_t *s, double e, double n, double sigma, double *nis
              * outage) or the GNSS jumped and stayed. Trust GNSS again. */
             dr_nav_set_position(s, e, n, sigma);
             s->n_reanchor++;
+            /* The speed / heading that let the position drift are suspect too:
+             * open them up so the next GNSS velocity can correct them. */
+            if (s->P[DR_V][DR_V] < 4.0) s->P[DR_V][DR_V] = 4.0;
+            if (s->P[DR_PSI][DR_PSI] < 100.0 * D2R * D2R) s->P[DR_PSI][DR_PSI] = 100.0 * D2R * D2R;
             return DR_UPD_REANCHORED;
         }
         return DR_UPD_REJECTED;
@@ -233,19 +237,51 @@ int dr_nav_update_vel(dr_nav_t *s, double ve, double vn, double sigma, double *n
     R[0] = R[1] = sigma * sigma;
     nis = kf_update(s, 2, H, y, R, 0);
     if (nis_out) *nis_out = nis;
-    if (nis > 4.0 * s->cfg.nis_gate) return DR_UPD_REJECTED;   /* loose: velocity re-aligns heading */
+    if (nis > 4.0 * s->cfg.nis_gate) {           /* loose: velocity re-aligns heading */
+        if (++s->vel_reject_run >= 2) {
+            /* Speed and heading disagree with GNSS beyond what a linear update can
+             * fix (wrong speed sign: -v along psi looks like +v along psi+pi).
+             * The GNSS velocity is the direction of travel; take it as forward. */
+            dr_nav_align(s, atan2(vn, ve), hypot(ve, vn), 5.0 * D2R, 0.3);
+            s->vel_reject_run = 0;
+            s->n_realign++;
+            return DR_UPD_REALIGNED;
+        }
+        return DR_UPD_REJECTED;
+    }
+    s->vel_reject_run = 0;
     kf_update(s, 2, H, y, R, 1);
     return DR_UPD_APPLIED;
 }
 
 int dr_nav_update_speed(dr_nav_t *s, double speed, double sigma) {
     double H[2][DR_NX] = { { 0 } }, y[2], R[2];
-    double sgn = s->x[DR_V] < 0.0 ? -1.0 : 1.0;
-    H[0][DR_V] = sgn;
-    y[0] = speed - fabs(s->x[DR_V]);
+    if (speed > 1.0) {                 /* forward: the update can also fix a wrong sign */
+        H[0][DR_V] = 1.0;
+        y[0] = speed - s->x[DR_V];
+    } else {
+        double sgn = s->x[DR_V] < 0.0 ? -1.0 : 1.0;
+        H[0][DR_V] = sgn;
+        y[0] = speed - fabs(s->x[DR_V]);
+    }
     R[0] = sigma * sigma;
     kf_update(s, 1, H, y, R, 1);
     return DR_UPD_APPLIED;
+}
+
+int dr_nav_limit_speed(dr_nav_t *s, double vmin, double vmax, double sigma) {
+    /* Inequality constraint as a measurement at the violated bound: the
+     * correlated states (ba, sg) are corrected with it, so the runaway that
+     * crossed the bound is also slowed. */
+    double H[2][DR_NX] = { { 0 } }, y[2], R[2], lim;
+    if (s->x[DR_V] > vmax) lim = vmax;
+    else if (s->x[DR_V] < vmin) lim = vmin;
+    else return 0;
+    H[0][DR_V] = 1.0;
+    y[0] = lim - s->x[DR_V];
+    R[0] = sigma * sigma;
+    kf_update(s, 1, H, y, R, 1);
+    return 1;
 }
 
 void dr_nav_update_zupt(dr_nav_t *s) {

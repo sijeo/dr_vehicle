@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""Offline replay of dr_dead_reckoning_app_ins15_v3 on a recorded run.
+
+Re-runs the navigation chain on the PC from the logs the app writes:
+  imuframes_<stamp>.bin   50 Hz IMU frames (vehicle-frame accel, sensor gyro, SFLP gyro bias)
+  navlog_<stamp>.csv      GNSS measurements (rows with gnss_fresh = 1)
+
+and writes a navlog-compatible CSV that tools/plot_dr_log.py can plot (PNGs + KML).
+
+The chain is a line-for-line Python port of
+  platform/pi/test_app/imu_fusion.c   Mahony AHRS + gravity removal (a_fwd, w_up)
+  platform/pi/dr_nav.c                planar EKF
+  dr_dead_reckoning_app_ins15_v3.c    stationary detector, ZUPT/ZARU, GNSS gating, modes
+Keep it in step with the C code when either changes.
+
+--fixes selects the behaviour (comma separated, default: all but rawacc):
+  gnss   one position per GNSS epoch (the GGA one) and epoch-aware jump check
+         (driver/app fix: the RMC position repeats the previous epoch)
+  ahrs   AHRS accel correction compensated for vehicle motion, low gain while moving
+  ekf    GNSS velocity recovers a wrong speed sign; forward prior at low speed
+  delay  GNSS measurements applied at their real time (state history), measured latencies
+  reacq  after a DR period GNSS is used again only after GNSS_REACQ_N good fixes in a row
+         (HDOP <= GNSS_REACQ_HDOP, none rejected)
+  vlimit while dead-reckoning the speed is held within [DR_VMIN, last GNSS speed + margin]
+  rawacc a_fwd = vehicle-frame forward accelerometer (gravity from mount/road pitch -> EKF ba)
+         instead of the AHRS gravity-removed level accel
+  none   the logged behaviour (use it to check that the port reproduces the log)
+
+Usage:
+  python tools/replay_dr.py platform/pi/nav_logs/navlog_2026-12-12_15-25-00.csv
+  python tools/replay_dr.py navlog.csv --fixes none --out replay_orig.csv
+  python tools/replay_dr.py navlog.csv --outage-test 90,30       # GNSS off 30 s in every 90 s
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import struct
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+D2R, R2D = math.pi / 180.0, 180.0 / math.pi
+
+# ---- app constants (dr_dead_reckoning_app_ins15_v3.c) ----
+GNSS_HDOP_MAX_GOOD, GNSS_HDOP_MAX_USABLE = 2.0, 5.0
+MAX_GNSS_SPEED_MPS, MAX_GNSS_ACCEL_MPS2, MAX_GNSS_POS_JUMP_M, GNSS_MAX_DT_S = 45.0, 8.0, 60.0, 5.0
+GNSS_MIN_EPOCH_S = 0.9
+GNSS_COURSE_SPEED_MIN, GNSS_ALIGN_SPEED, GNSS_TIMEOUT_S = 3.0, 4.0, 2.0
+STILL_GYRO_DPS, STILL_ACC_STD, STILL_ACC_STD_NO_GNSS, STILL_GNSS_SPEED, STILL_HOLD_S = 1.0, 0.20, 0.08, 0.30, 1.0
+GNSS_LATENCY_S, GNSS_POS_SIGMA, GNSS_VEL_SIGMA = 0.10, 1.5, 0.15
+# fix "delay": measured on the 2026-12-12 log (GNSS course/speed vs IMU yaw/accel cross-correlation)
+GNSS_LAT_POS_S, GNSS_LAT_VEL_S = 1.75, 3.0
+GNSS_HIST_S = 6.0
+AHRS_ALONG = "none"         # longitudinal accel compensation for the AHRS: ekf | gnss | none (C: none)
+AHRS_KP, AHRS_KI = 0.3, 0.0
+AHRS_ACC_TOL = 0.10
+# fix "ahrs" (imu_fusion.c)
+AHRS_KP_MOVING = 0.1
+AHRS_MOVING_SPEED = 1.0
+AHRS_REINIT_TILT_DEG = 20.0
+# fix "reacq": after a DR period, GNSS is used again only after this many good fixes in a row
+GNSS_REACQ_N, GNSS_REACQ_HDOP = 3, 3.0
+# fix "vlimit": while dead-reckoning, speed is held within [DR_VMIN, last GNSS speed + margin]
+DR_VMAX_MARGIN, DR_VMAX_RATE, DR_VMIN, DR_VLIMIT_SIGMA = 5.0, 0.0, -2.0, 0.3
+
+
+# =============================================================== input
+def load_frames(path: Path) -> pd.DataFrame:
+    cache = path.with_suffix(".frames.pkl")
+    if cache.exists() and cache.stat().st_mtime > path.stat().st_mtime:
+        return pd.read_pickle(cache)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "pi" / "test_app"))
+    from imu_rotation_dashboard import parse_frame  # noqa: E402
+    keep = ["imu_time_ns", "flags", "acc_filt_x_mps2", "acc_filt_y_mps2", "acc_filt_z_mps2",
+            "acc_unf_x_mps2", "acc_unf_y_mps2", "acc_unf_z_mps2",
+            "acc_sensor_x_mps2", "acc_sensor_y_mps2", "acc_sensor_z_mps2",
+            "gyro_sensor_raw_x_dps", "gyro_sensor_raw_y_dps", "gyro_sensor_raw_z_dps",
+            "gyro_unf_x_dps", "gyro_unf_y_dps", "gyro_unf_z_dps",
+            "gbias_sflp_x_dps", "gbias_sflp_y_dps", "gbias_sflp_z_dps",
+            "acc_std_x", "acc_std_y", "acc_std_z", "gyro_norm_filt_dps",
+            "q_ahrs_w", "q_ahrs_x", "q_ahrs_y", "q_ahrs_z", "lin_lvl_fwd_mps2", "fusion_flags"]
+    data = path.read_bytes()
+    rows, i = [], 0
+    while i + 12 <= len(data):
+        size = struct.unpack_from("!H", data, i + 6)[0]
+        try:
+            d = parse_frame(data[i:i + size])
+            rows.append([d.get(k, np.nan) for k in keep])
+        except ValueError:
+            pass
+        i += size if size > 0 else 1
+    f = pd.DataFrame(rows, columns=keep)
+    f["t"] = f["imu_time_ns"] * 1e-9
+    f.to_pickle(cache)
+    return f
+
+
+def mount_from_frames(f: pd.DataFrame) -> np.ndarray:
+    """Sensor->vehicle rotation (R_bv) from the vehicle-frame vs sensor-frame gyro (Procrustes)."""
+    a = f[["gyro_sensor_raw_x_dps", "gyro_sensor_raw_y_dps", "gyro_sensor_raw_z_dps"]].to_numpy(float)
+    b = f[["gyro_unf_x_dps", "gyro_unf_y_dps", "gyro_unf_z_dps"]].to_numpy(float)
+    m = np.linalg.norm(a, axis=1) > 3.0
+    a, b = a[m] - a[m].mean(0), b[m] - b[m].mean(0)
+    u, _, vt = np.linalg.svd(b.T @ a)
+    d = np.sign(np.linalg.det(u @ vt))
+    return u @ np.diag([1, 1, d]) @ vt
+
+
+def gnss_measurements(nav: pd.DataFrame, fix_gnss: bool, lat_pos: float, lat_vel: float) -> list[dict]:
+    """GNSS measurements as the app's GNSS thread produced them (one per fresh navlog row).
+
+    The navlog keeps only the last measurement per 0.1 s row; on this receiver each epoch gave
+    RMC (new speed, position of the previous epoch) then GGA 0.1 s later (new position).
+    fix_gnss=False reproduces that; True gives what the fixed driver delivers: velocity at
+    RMC time, the GGA position once per epoch."""
+    g = nav[nav["gnss_fresh"] == 1]
+    rows = g[["time_s", "gnss_fix", "gnss_E", "gnss_N", "lat_deg", "lon_deg", "gnss_speed_mps",
+              "course_deg", "hdop"]].to_numpy(float)
+    out, prev = [], None
+    for k, (t, fix, e, n, lat, lon, spd, crs, hdop) in enumerate(rows):
+        m = dict(t_arr=t, t=t - lat_pos, t_pos=t - lat_pos, t_vel=t - lat_vel, have_fix=int(fix) == 1, e=e, n=n, lat=lat, lon=lon,
+                 speed=spd, course=crs, hdop=hdop, course_valid=spd >= GNSS_COURSE_SPEED_MIN)
+        new_vel = prev is None or spd != prev["speed"] or crs != prev["course"] or t - prev["t_arr"] > 0.5
+        second_of_epoch = prev is not None and t - prev["t_arr"] < 0.5
+        if not fix_gnss:
+            m["pos_fresh"], m["vel_fresh"] = True, new_vel
+        else:
+            # fixed driver: the second update of an epoch is the GGA position; the first (RMC)
+            # carries velocity only, unless there is no second one (parked: GGA unchanged).
+            nxt = rows[k + 1] if k + 1 < len(rows) else None
+            has_second = nxt is not None and nxt[0] - t < 0.5
+            if second_of_epoch:
+                m["pos_fresh"], m["vel_fresh"] = True, False
+            else:
+                m["pos_fresh"], m["vel_fresh"] = not has_second, new_vel
+        out.append(m)
+        prev = m
+    return out
+
+
+# =============================================================== imu_fusion.c port
+def quat_to_mat(q):
+    w, x, y, z = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                     [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                     [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+
+
+def quat_from_euler(roll, pitch, yaw):
+    cr, sr, cp, sp, cy, sy = (math.cos(roll / 2), math.sin(roll / 2), math.cos(pitch / 2),
+                              math.sin(pitch / 2), math.cos(yaw / 2), math.sin(yaw / 2))
+    q = np.array([cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+                  cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy])
+    return q / np.linalg.norm(q)
+
+
+class Mahony:
+    def __init__(self, kp, ki):
+        self.kp, self.ki = kp, ki
+        self.q = np.array([1.0, 0, 0, 0])
+        self.integral = np.zeros(3)
+        self.initialized = False
+
+    def init_from_accel(self, a):
+        roll = math.atan2(a[1], a[2])
+        pitch = math.atan2(-a[0], math.hypot(a[1], a[2]))
+        self.q = quat_from_euler(roll, pitch, 0.0)
+        self.integral[:] = 0
+        self.initialized = True
+
+    def update(self, gyro, acc, dt, use_acc, kp):
+        gx, gy, gz = gyro
+        qw, qx, qy, qz = self.q
+        if use_acc:
+            ax, ay, az = acc / np.linalg.norm(acc)
+            vx = 2 * (qx * qz - qw * qy)
+            vy = 2 * (qw * qx + qy * qz)
+            vz = qw * qw - qx * qx - qy * qy + qz * qz
+            ex, ey, ez = ay * vz - az * vy, az * vx - ax * vz, ax * vy - ay * vx
+            if self.ki > 0:
+                self.integral += self.ki * np.array([ex, ey, ez]) * dt
+            gx += kp * ex; gy += kp * ey; gz += kp * ez
+        gx += self.integral[0]; gy += self.integral[1]; gz += self.integral[2]
+        h = 0.5 * dt
+        q = np.array([qw + (-qx * gx - qy * gy - qz * gz) * h,
+                      qx + (qw * gx + qy * gz - qz * gy) * h,
+                      qy + (qw * gy - qx * gz + qz * gx) * h,
+                      qz + (qw * gz + qx * gy - qy * gx) * h])
+        self.q = q / np.linalg.norm(q)
+
+
+def angle_deg(a, b):
+    c = np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+# =============================================================== dr_nav.c port
+PE, PN, V, PSI, BG, BA, SG, NX = range(8)
+APPLIED, REJECTED, REANCHORED, SKIPPED, REALIGNED = 0, 1, 2, 3, 4
+
+
+def wrap_pi(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+class DrNav:
+    def __init__(self, fix_ekf: bool):
+        self.fix = fix_ekf
+        self.sigma_acc, self.sigma_gyro, self.sigma_slip = 0.15, 0.05 * D2R, 0.05
+        self.rw_bg, self.rw_ba, self.rw_sg = 0.0005 * D2R, 0.002, 1e-5
+        self.zupt_sigma, self.zaru_sigma, self.nis_gate, self.reanchor_after = 0.02, 0.01 * D2R, 13.8, 5
+        self.x = np.zeros(NX)
+        self.P = np.zeros((NX, NX))
+        self.P[PE, PE] = self.P[PN, PN] = 100.0
+        self.P[V, V] = 4.0
+        self.P[PSI, PSI] = math.pi ** 2
+        self.P[BG, BG] = (0.02 * D2R) ** 2
+        self.P[BA, BA] = 0.10 ** 2
+        self.P[SG, SG] = 0.01 ** 2
+        self.positioned = self.aligned = False
+        self.pos_reject_run = self.vel_reject_run = 0
+        self.n_reanchor = self.n_realign = 0
+
+    def _zero_cross(self, i):
+        d = self.P[i, i]
+        self.P[i, :] = 0; self.P[:, i] = 0; self.P[i, i] = d
+
+    def set_position(self, e, n, sigma):
+        self.x[PE], self.x[PN] = e, n
+        self._zero_cross(PE); self._zero_cross(PN)
+        self.P[PE, PE] = self.P[PN, PN] = sigma * sigma
+        self.positioned = True
+        self.pos_reject_run = 0
+
+    def align(self, psi, v, sp, sv):
+        self.x[PSI], self.x[V] = wrap_pi(psi), v
+        self._zero_cross(PSI); self._zero_cross(V)
+        self.P[PSI, PSI], self.P[V, V] = sp * sp, sv * sv
+        self.aligned = True
+
+    def predict(self, a_fwd, w_up, dt):
+        if dt <= 0 or dt > 0.2:
+            return
+        psi, v = self.x[PSI], self.x[V]
+        c, s = math.cos(psi), math.sin(psi)
+        w = (1 + self.x[SG]) * w_up - self.x[BG]
+        self.x[V] += (a_fwd - self.x[BA]) * dt
+        self.x[PSI] = wrap_pi(psi + w * dt)
+        F = np.eye(NX)
+        if self.aligned:
+            self.x[PE] += v * c * dt
+            self.x[PN] += v * s * dt
+            F[PE, V], F[PE, PSI] = c * dt, -v * s * dt
+            F[PN, V], F[PN, PSI] = s * dt, v * c * dt
+        F[V, BA] = -dt
+        F[PSI, BG] = -dt
+        F[PSI, SG] = w_up * dt
+        self.P = F @ self.P @ F.T
+        self.P[PE, PE] += self.sigma_slip ** 2 * dt
+        self.P[PN, PN] += self.sigma_slip ** 2 * dt
+        self.P[V, V] += self.sigma_acc ** 2 * dt
+        self.P[PSI, PSI] += self.sigma_gyro ** 2 * dt
+        self.P[BG, BG] += self.rw_bg ** 2 * dt
+        self.P[BA, BA] += self.rw_ba ** 2 * dt
+        self.P[SG, SG] += self.rw_sg ** 2 * dt
+        if not self.aligned and self.P[PSI, PSI] > math.pi ** 2:
+            self.P[PSI, PSI] = math.pi ** 2
+
+    def _kf(self, H, y, R, apply):
+        PHt = self.P @ H.T
+        S = H @ PHt + np.diag(R)
+        try:
+            Si = np.linalg.inv(S)
+        except np.linalg.LinAlgError:
+            return math.inf
+        nis = float(y @ Si @ y)
+        if not apply:
+            return nis
+        K = PHt @ Si
+        self.x += K @ y
+        self.x[PSI] = wrap_pi(self.x[PSI])
+        A = np.eye(NX) - K @ H
+        P = A @ self.P @ A.T + K @ np.diag(R) @ K.T
+        self.P = 0.5 * (P + P.T)
+        return nis
+
+    def update_pos(self, e, n, sigma):
+        if not self.positioned:
+            self.set_position(e, n, sigma); return REANCHORED, 0.0
+        if not self.aligned:
+            self.set_position(e, n, sigma); return SKIPPED, 0.0
+        H = np.zeros((2, NX)); H[0, PE] = H[1, PN] = 1
+        y = np.array([e - self.x[PE], n - self.x[PN]])
+        R = np.array([sigma * sigma] * 2)
+        nis = self._kf(H, y, R, False)
+        if nis > self.nis_gate:
+            self.pos_reject_run += 1
+            if self.pos_reject_run >= self.reanchor_after:
+                self.set_position(e, n, sigma)
+                self.n_reanchor += 1
+                if self.fix:          # the speed / heading that caused the drift are suspect too
+                    self.P[V, V] = max(self.P[V, V], 4.0)
+                    self.P[PSI, PSI] = max(self.P[PSI, PSI], (10 * D2R) ** 2)
+                return REANCHORED, nis
+            return REJECTED, nis
+        self.pos_reject_run = 0
+        self._kf(H, y, R, True)
+        return APPLIED, nis
+
+    def update_vel(self, ve, vn, sigma):
+        if not self.aligned:
+            return SKIPPED, 0.0
+        psi, v = self.x[PSI], self.x[V]
+        c, s = math.cos(psi), math.sin(psi)
+        H = np.zeros((2, NX))
+        H[0, V], H[0, PSI] = c, -v * s
+        H[1, V], H[1, PSI] = s, v * c
+        y = np.array([ve - v * c, vn - v * s])
+        R = np.array([sigma * sigma] * 2)
+        nis = self._kf(H, y, R, False)
+        if nis > 4 * self.nis_gate:
+            if self.fix:
+                self.vel_reject_run += 1
+                if self.vel_reject_run >= 2:
+                    self.align(math.atan2(vn, ve), math.hypot(ve, vn), 5 * D2R, 0.3)
+                    self.vel_reject_run = 0
+                    self.n_realign += 1
+                    return REALIGNED, nis
+            return REJECTED, nis
+        self.vel_reject_run = 0
+        self._kf(H, y, R, True)
+        return APPLIED, nis
+
+    def update_speed(self, speed, sigma):
+        H = np.zeros((1, NX))
+        if self.fix and speed > 1.0:            # a road vehicle drives forward
+            H[0, V] = 1.0
+            y = np.array([speed - self.x[V]])
+        else:
+            sgn = -1.0 if self.x[V] < 0 else 1.0
+            H[0, V] = sgn
+            y = np.array([speed - abs(self.x[V])])
+        self._kf(H, y, np.array([sigma * sigma]), True)
+        return APPLIED
+
+    def update_zupt(self):
+        H = np.zeros((1, NX)); H[0, V] = 1
+        self._kf(H, np.array([-self.x[V]]), np.array([self.zupt_sigma ** 2]), True)
+
+    def update_zaru(self, w):
+        H = np.zeros((1, NX)); H[0, BG] = 1
+        self._kf(H, np.array([w - self.x[BG]]), np.array([self.zaru_sigma ** 2]), True)
+
+
+# =============================================================== app loop
+def gnss_validate(prev, cur, fix_gnss):
+    if not cur["have_fix"]:
+        return 1
+    if not (math.isfinite(cur["e"]) and math.isfinite(cur["n"])):
+        return 8                                   # before the ENU origin was set
+    if cur["speed"] < 0 or cur["speed"] > MAX_GNSS_SPEED_MPS:
+        return 4
+    if cur["hdop"] > GNSS_HDOP_MAX_USABLE:
+        return 5
+    if prev is not None and cur["pos_fresh"]:
+        dt = cur["t"] - prev["t"]
+        if 0 < dt <= GNSS_MAX_DT_S:
+            jump = math.hypot(cur["e"] - prev["e"], cur["n"] - prev["n"])
+            if fix_gnss:
+                if jump == 0.0 and cur["speed"] > 1.5:      # repeated position: not a new measurement
+                    cur["pos_fresh"] = False
+                dt = max(dt, GNSS_MIN_EPOCH_S)
+            if cur["pos_fresh"] and (jump > MAX_GNSS_POS_JUMP_M or jump / dt > MAX_GNSS_SPEED_MPS):
+                return 6
+            if abs(cur["speed"] - prev["speed"]) / dt > MAX_GNSS_ACCEL_MPS2:
+                return 7
+    h = cur["hdop"]
+    cur["r_scale"] = 1.0 if h <= GNSS_HDOP_MAX_GOOD else (h * h / 4.0 if h <= 4.0 else 6.25)
+    return 0
+
+
+def run(frames, nav, fixes, outage, t_start):
+    fix_gnss, fix_ahrs, fix_ekf, fix_delay = ("gnss" in fixes, "ahrs" in fixes, "ekf" in fixes,
+                                              "delay" in fixes)
+    fix_rawacc = "rawacc" in fixes
+    fix_reacq, fix_vlimit = "reacq" in fixes, "vlimit" in fixes
+    R_bv = mount_from_frames(frames[frames.t > t_start])
+    lat_pos, lat_vel = (GNSS_LAT_POS_S, GNSS_LAT_VEL_S) if fix_delay else (GNSS_LATENCY_S, GNSS_LATENCY_S)
+    meas = gnss_measurements(nav, fix_gnss, lat_pos, lat_vel)
+    hist_t, hist_x = [], []                      # EKF state history for delayed GNSS measurements
+
+    def hist_at(tm):
+        """EKF state (pE, pN, v, psi) at time tm (nearest stored sample)."""
+        if not hist_t:
+            return nav_f.x[[PE, PN, V, PSI]].copy()
+        i = min(max(np.searchsorted(hist_t, tm), 0), len(hist_t) - 1)
+        return hist_x[i]
+
+    def shift_hist(x_before):
+        """Apply the correction just made to the stored states too, so that 'now minus then'
+        is propagation only (otherwise a correction would be counted again)."""
+        if not fix_delay or not hist_x:
+            return
+        dx = nav_f.x[[PE, PN, V, PSI]] - x_before[[PE, PN, V, PSI]]
+        dx[3] = wrap_pi(dx[3])
+        if np.any(dx != 0):
+            for hx in hist_x:
+                hx += dx
+    # validation runs in the GNSS thread, in arrival order
+    prev = None
+    for m in meas:
+        m["reject"] = gnss_validate(prev, m, fix_gnss)
+        if m["reject"] == 0 and m["pos_fresh"]:
+            prev = m
+    f = frames[frames.t >= t_start].reset_index(drop=True)
+    t_arr = f.t.to_numpy()
+    acc_v = f[["acc_filt_x_mps2", "acc_filt_y_mps2", "acc_filt_z_mps2"]].to_numpy(float)
+    g_raw = f[["gyro_sensor_raw_x_dps", "gyro_sensor_raw_y_dps", "gyro_sensor_raw_z_dps"]].to_numpy(float) * D2R
+    gb = f[["gbias_sflp_x_dps", "gbias_sflp_y_dps", "gbias_sflp_z_dps"]].to_numpy(float) * D2R
+    acc_std = f[["acc_std_x", "acc_std_y", "acc_std_z"]].max(axis=1).to_numpy(float)
+    gyro_norm = f["gyro_norm_filt_dps"].to_numpy(float)
+    bump = (f["flags"].to_numpy(int) >> 4) & 1
+    g_ref = 9.211
+
+    ahrs = Mahony(AHRS_KP, AHRS_KI)
+    nav_f = DrNav(fix_ekf)
+    t0 = nav.time_s.iloc[0]
+    G = dict(last=None, t_last_used=-1.0, good_run=0, v_ref=None, t_vlim=-1.0, n_held=0)
+    still_since, still_w = -1.0, []
+    t_prev, t_log, t_zupt = None, -1.0, -1.0
+    gi = 0
+    rows = []
+    v_gnss_prev = None
+    a_long = 0.0
+    used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0)
+    lat0, lon0 = 12.8066282, 77.7168558
+    a_, e2 = 6378137.0, 6.69437999014e-3
+    s_ = math.sin(lat0 * D2R); w_ = math.sqrt(1 - e2 * s_ * s_)
+    mlat, mlon = a_ * (1 - e2) / w_ ** 3, a_ / w_ * math.cos(lat0 * D2R)
+
+    for k in range(len(f)):
+        t = t_arr[k]
+        dt = 0.0 if t_prev is None else t - t_prev
+        t_prev = t
+        wv = R_bv @ g_raw[k] - gb[k]
+        a = acc_v[k]
+        # ---- AHRS ----
+        gnss_recent = G["last"] is not None and t - G["last"]["t"] < 2.0 and G["last"]["reject"] == 0
+        acc_ahrs, kp = a, AHRS_KP
+        if fix_ahrs:
+            spd = G["last"]["speed"] if (gnss_recent and not fix_delay) else abs(nav_f.x[V])
+            if AHRS_ALONG == "gnss":
+                al = a_long if gnss_recent else 0.0
+            elif AHRS_ALONG == "ekf" and len(hist_t) > 60:
+                al = (nav_f.x[V] - hist_x[-50][2]) / max(t - hist_t[-50], 0.2)
+            else:
+                al = 0.0
+            acc_ahrs = a - np.array([al, spd * wv[2], 0.0])
+            if spd > AHRS_MOVING_SPEED:
+                kp = AHRS_KP_MOVING
+        acc_ok = abs(np.linalg.norm(acc_ahrs) - g_ref) < AHRS_ACC_TOL * g_ref and not bump[k]
+        if not ahrs.initialized:
+            if acc_ok:
+                ahrs.init_from_accel(a)
+        elif 0 < dt <= 0.05:
+            ahrs.update(wv, acc_ahrs, dt, acc_ok, kp)
+            if fix_ahrs and gyro_norm[k] < 2.0 and abs(np.linalg.norm(a) - g_ref) < 0.03 * g_ref:
+                R = quat_to_mat(ahrs.q)
+                if angle_deg(a, R[2]) > AHRS_REINIT_TILT_DEG:     # attitude lost: restart from gravity
+                    ahrs.init_from_accel(a)
+        R = quat_to_mat(ahrs.q)
+        yaw = math.atan2(R[1, 0], R[0, 0])
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        Rz_inv = np.array([[cy, sy, 0], [-sy, cy, 0], [0, 0, 1]])
+        a_lvl = Rz_inv @ R @ a
+        a_fwd = a[0] if fix_rawacc else a_lvl[0]      # rawacc: gravity leak left to the EKF's ba
+        w_up = R[2] @ wv
+        # ---- stationary detector ----
+        imu_still = gyro_norm[k] < STILL_GYRO_DPS and acc_std[k] < (STILL_ACC_STD if gnss_recent else STILL_ACC_STD_NO_GNSS)
+        gnss_slow = not gnss_recent or G["last"]["speed"] < STILL_GNSS_SPEED
+        if imu_still and gnss_slow:
+            if still_since < 0:
+                still_since = t
+        else:
+            still_since = -1.0
+        still = still_since >= 0 and t - still_since >= STILL_HOLD_S
+        # ---- navigation ----
+        nav_f.predict(a_fwd, w_up, dt)
+        hist_t.append(t); hist_x.append(nav_f.x[[PE, PN, V, PSI]].copy())
+        if hist_t[0] < t - GNSS_HIST_S - 1.0:
+            cut = int(np.searchsorted(hist_t, t - GNSS_HIST_S))
+            del hist_t[:cut]; del hist_x[:cut]
+        zupt_now = False
+        if still:
+            still_w.append(w_up)
+            if t - t_zupt >= 0.1:
+                xb = nav_f.x.copy()
+                nav_f.update_zupt(); nav_f.update_zaru(float(np.mean(still_w)))
+                shift_hist(xb)
+                still_w, t_zupt, zupt_now = [], t, True
+        else:
+            still_w = []
+        # ---- GNSS ----
+        while gi < len(meas) and meas[gi]["t_arr"] <= t:
+            m = meas[gi]; gi += 1
+            G["last"] = m; used["fresh"] = 1
+            if m["reject"]:
+                used["reject"] = 1
+                if m["pos_fresh"] and not (outage and fmod_ok(t - t_start, outage)):
+                    G["good_run"] = 0
+                continue
+            if outage and fmod_ok(t - t_start, outage):
+                continue
+            if m["pos_fresh"]:            # good-fix run (any rejected fix above ended it)
+                G["good_run"] = G["good_run"] + 1 if not (m["hdop"] > GNSS_REACQ_HDOP) else 0   # unknown HDOP counts as good
+            in_dr = nav_f.aligned and G["t_last_used"] > 0 and t - G["t_last_used"] >= GNSS_TIMEOUT_S
+            if fix_reacq and in_dr and G["good_run"] < GNSS_REACQ_N:
+                G["n_held"] += 1; used["reacq"] = 1
+                continue
+            if m["vel_fresh"]:
+                if v_gnss_prev is not None and 0.5 < m["t"] - v_gnss_prev[0] < 2.5:
+                    a_long = (m["speed"] - v_gnss_prev[1]) / (m["t"] - v_gnss_prev[0])
+                v_gnss_prev = (m["t"], m["speed"])
+            lag = min(max(t - m["t"], 0.0), 1.0)
+            v, psi = nav_f.x[V], nav_f.x[PSI]
+            sig = GNSS_POS_SIGMA * math.sqrt(m.get("r_scale", 1.0))
+            if m["pos_fresh"]:
+                e, n = m["e"], m["n"]
+                if fix_delay and nav_f.aligned:
+                    # innovation against the state at measurement time, applied to the current state
+                    h = hist_at(m["t_pos"])
+                    e += nav_f.x[PE] - h[0]; n += nav_f.x[PN] - h[1]
+                elif nav_f.aligned:
+                    e += v * math.cos(psi) * lag; n += v * math.sin(psi) * lag
+                xb = nav_f.x.copy()
+                r, nis = nav_f.update_pos(e, n, sig)
+                shift_hist(xb)
+                if r == APPLIED:
+                    used["pos"] = 1; G["t_last_used"] = t
+                if r == REANCHORED and nav_f.aligned:
+                    used["snap"] = 1; G["t_last_used"] = t
+            if m["vel_fresh"]:
+                psi_g = math.pi / 2 - m["course"] * D2R
+                spd_g = m["speed"]
+                if fix_delay:
+                    h = hist_at(m["t_vel"])
+                    psi_g += nav_f.x[PSI] - h[3]           # rotate by the yaw change since then
+                    spd_g = max(spd_g + abs(nav_f.x[V]) - abs(h[2]), 0.0)
+                ve, vn = spd_g * math.cos(psi_g), spd_g * math.sin(psi_g)
+                xb = nav_f.x.copy()
+                if not nav_f.aligned and nav_f.positioned and m["course_valid"] and m["speed"] > GNSS_ALIGN_SPEED:
+                    nav_f.align(psi_g, spd_g, 3 * D2R, 0.3)
+                elif nav_f.aligned:
+                    if m["course_valid"] and m["speed"] > GNSS_COURSE_SPEED_MIN:
+                        r, _ = nav_f.update_vel(ve, vn, GNSS_VEL_SIGMA)
+                    else:
+                        r = nav_f.update_speed(spd_g, GNSS_VEL_SIGMA)
+                    if r in (APPLIED, REALIGNED):
+                        used["vel"] = 1; G["t_last_used"] = t
+                        G["v_ref"] = spd_g
+                shift_hist(xb)
+        # ---- speed limit while dead-reckoning ----
+        if (fix_vlimit and nav_f.aligned and G["v_ref"] is not None and G["t_last_used"] > 0
+                and t - G["t_last_used"] >= GNSS_TIMEOUT_S and t - G["t_vlim"] >= 0.1):
+            G["t_vlim"] = t
+            t_out = t - G["t_last_used"]
+            vmax = G["v_ref"] + DR_VMAX_MARGIN + DR_VMAX_RATE * t_out
+            v = nav_f.x[V]
+            lim = vmax if v > vmax else (DR_VMIN if v < DR_VMIN else None)
+            if lim is not None:
+                xb = nav_f.x.copy()
+                H = np.zeros((1, NX)); H[0, V] = 1.0
+                nav_f._kf(H, np.array([lim - v]), np.array([DR_VLIMIT_SIGMA ** 2]), True)
+                shift_hist(xb)
+        if not nav_f.positioned:
+            mode = "WAIT_GNSS"
+        elif not nav_f.aligned:
+            mode = "ALIGNING"
+        else:
+            mode = "NAV_GNSS" if G["t_last_used"] > 0 and t - G["t_last_used"] < GNSS_TIMEOUT_S else "NAV_DR"
+        # ---- log at 10 Hz ----
+        if t - t_log >= 0.1:
+            t_log = t
+            gm = G["last"]
+            lat = lat0 + nav_f.x[PN] / mlat * R2D if nav_f.positioned else np.nan
+            lon = lon0 + nav_f.x[PE] / mlon * R2D if nav_f.positioned else np.nan
+            ok = gm is not None and gm["reject"] == 0 and nav_f.positioned
+            eE = nav_f.x[PE] - gm["e"] if ok else np.nan
+            eN = nav_f.x[PN] - gm["n"] if ok else np.nan
+            sim = bool(outage) and fmod_ok(t - t_start, outage)
+            rows.append(dict(
+                time_s=t, mode=mode, ekf_lat=lat, ekf_lon=lon, E=nav_f.x[PE], N=nav_f.x[PN], speed_mps=nav_f.x[V],
+                heading_enu_deg=nav_f.x[PSI] * R2D, heading_cog_deg=(450 - nav_f.x[PSI] * R2D) % 360,
+                bg_dps=nav_f.x[BG] * R2D, ba_mps2=nav_f.x[BA], sg=nav_f.x[SG],
+                gnss_fix=int(gm["have_fix"]) if gm else 0, gnss_fresh=used["fresh"],
+                lat_deg=gm["lat"] if gm else np.nan, lon_deg=gm["lon"] if gm else np.nan,
+                gnss_speed_mps=gm["speed"] if gm else np.nan, course_deg=gm["course"] if gm else np.nan,
+                hdop=gm["hdop"] if gm else np.nan, gnss_E=gm["e"] if gm else np.nan, gnss_N=gm["n"] if gm else np.nan,
+                err_E=eE, err_N=eN, err_H=math.hypot(eE, eN) if ok else np.nan,
+                gnss_reject=used["reject"], gnss_used_pos=used["pos"], gnss_used_vel=used["vel"],
+                snap_applied=used["snap"], reacq_active=used["reacq"],
+                outage_s=(t - G["t_last_used"]) if nav_f.aligned and G["t_last_used"] > 0 else 0.0,
+                outage_sim=int(sim), zupt_active=int(zupt_now or still), a_fwd_mps2=a_fwd, w_up_dps=w_up * R2D))
+            used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0)
+    out = pd.DataFrame(rows)
+    out.attrs.update(reanchors=nav_f.n_reanchor, realigns=nav_f.n_realign, held=G["n_held"])
+    return out
+
+
+def fmod_ok(t, outage):
+    period, length = outage
+    return math.fmod(t, period) > period - length
+
+
+# =============================================================== metrics
+def metrics(rep: pd.DataFrame, nav: pd.DataFrame, t_start: float, ref_lat: float) -> dict:
+    """Errors against a GNSS reference that does not depend on the replay's own gating:
+    the fresh GNSS positions of the log (second update of each epoch = current position)."""
+    g = nav[(nav.gnss_fresh == 1) & (nav.hdop <= 5.0)]
+    ref_t = g.time_s.to_numpy(); ref_e = g.gnss_E.to_numpy(); ref_n = g.gnss_N.to_numpy()
+    # keep the newest position per epoch
+    keep = np.r_[np.diff(ref_t) > 0.5, True]
+    ref_t, ref_e, ref_n = ref_t[keep] - ref_lat, ref_e[keep], ref_n[keep]
+    track = np.c_[ref_e, ref_n]
+    r = rep[rep["mode"].isin(["NAV_GNSS", "NAV_DR"])]
+    e = np.interp(ref_t, r.time_s, r.E, left=np.nan, right=np.nan)
+    n = np.interp(ref_t, r.time_s, r.N, left=np.nan, right=np.nan)
+    err = np.hypot(e - ref_e, n - ref_n)
+    ok = np.isfinite(err)
+    t_end_gnss = ref_t[-1]
+    tail = r[r.time_s > t_end_gnss + 5]
+    out = dict(err_vs_gnss_median=float(np.nanmedian(err[ok])), err_vs_gnss_p95=float(np.nanpercentile(err[ok], 95)))
+    if len(tail):
+        p = tail[["E", "N"]].to_numpy()[::10]
+        d = np.min(np.hypot(p[:, None, 0] - track[None, :, 0], p[:, None, 1] - track[None, :, 1]), axis=1)
+        out.update(tail_s=float(tail.time_s.iloc[-1] - tail.time_s.iloc[0]),
+                   tail_dist_to_road_median=float(np.median(d)), tail_dist_to_road_max=float(d.max()),
+                   tail_end_dist_to_road=float(d[-1]))
+    # simulated outages: error at the end against the GNSS reference
+    sim = rep["outage_sim"].to_numpy(int).astype(bool) & rep["mode"].isin(["NAV_GNSS", "NAV_DR"]).to_numpy()
+    if sim.any():
+        mm = np.r_[False, sim, False]
+        d = np.diff(mm.astype(int))
+        ends, errs, pcts = [], [], []
+        for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0] - 1):
+            te = rep.time_s.iloc[b]
+            j = np.argmin(np.abs(ref_t - te))
+            if abs(ref_t[j] - te) > 0.6 or te > t_end_gnss:
+                continue
+            seg = rep.iloc[a:b + 1]
+            dist = float(np.sum(np.abs(seg.speed_mps.to_numpy()) * np.r_[0, np.diff(seg.time_s)]))
+            gdist = float(np.sum(np.interp(seg.time_s, ref_t, np.r_[0, np.hypot(np.diff(ref_e), np.diff(ref_n))]
+                                           / np.maximum(np.r_[1, np.diff(ref_t)], 0.5))) * 0.1)
+            if gdist < 20:
+                continue
+            ee = math.hypot(np.interp(ref_t[j], rep.time_s, rep.E) - ref_e[j],
+                            np.interp(ref_t[j], rep.time_s, rep.N) - ref_n[j])
+            errs.append(ee); pcts.append(100 * ee / gdist); ends.append(te)
+        if errs:
+            out.update(outages_n=len(errs), outage_end_err_median=float(np.median(errs)),
+                       outage_end_err_p90=float(np.percentile(errs, 90)),
+                       outage_err_pct_median=float(np.median(pcts)))
+    nv = r[r.time_s < t_end_gnss]
+    out["neg_speed_pct"] = float(100 * np.mean(nv.speed_mps < -0.5))
+    out["nav_dr_pct"] = float(100 * np.mean(nv["mode"] == "NAV_DR"))
+    out["reanchors"] = rep.attrs.get("reanchors", 0)
+    out["realigns"] = rep.attrs.get("realigns", 0)
+    out["reacq_held"] = rep.attrs.get("held", 0)
+    # a_fwd vs GNSS acceleration (5 s windows)
+    gg = nav[nav.gnss_fresh == 1]
+    gt, gv = gg.time_s.to_numpy(), gg.gnss_speed_mps.to_numpy()
+    keep = np.r_[True, np.diff(gt) > 0.5]
+    gt, gv = gt[keep], gv[keep]
+    I = np.cumsum(rep.a_fwd_mps2.to_numpy() * np.r_[0, np.diff(rep.time_s)])
+    dv_g, dv_i = [], []
+    for i in range(len(gt)):
+        j = np.searchsorted(gt, gt[i] + 5)
+        if j >= len(gt) or gt[j] - gt[i] > 6 or min(gv[i], gv[j]) < 1.5 or gt[i] < t_start:
+            continue
+        a, b = np.searchsorted(rep.time_s, [gt[i], gt[j]])
+        if b >= len(I):
+            continue
+        dv_g.append(gv[j] - gv[i]); dv_i.append(I[b] - I[a])
+    if len(dv_g) > 20:
+        dv_g, dv_i = np.array(dv_g), np.array(dv_i)
+        out["a_fwd_corr"] = float(np.corrcoef(dv_g, dv_i)[0, 1])
+        out["a_fwd_gain"] = float(np.polyfit(dv_g, dv_i, 1)[0])
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("navlog", type=Path)
+    ap.add_argument("--imu", type=Path, default=None, help="imuframes .bin (default: from the navlog name)")
+    ap.add_argument("--fixes", default="gnss,delay,ahrs,ekf,reacq,vlimit")
+    ap.add_argument("--outage-test", default=None, help="P,L: ignore GNSS for L s every P s")
+    ap.add_argument("--start", type=float, default=None, help="replay start (s from log start; default: after mount cal)")
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--kp-moving", type=float, default=AHRS_KP_MOVING, help="AHRS kp while moving (fix ahrs)")
+    ap.add_argument("--ki", type=float, default=AHRS_KI, help="AHRS ki")
+    ap.add_argument("--no-reinit", action="store_true", help="fix ahrs without the attitude-lost restart")
+    ap.add_argument("--lat-pos", type=float, default=GNSS_LAT_POS_S, help="GNSS position latency, s (fix delay)")
+    ap.add_argument("--lat-vel", type=float, default=GNSS_LAT_VEL_S, help="GNSS velocity latency, s (fix delay)")
+    ap.add_argument("--along", default=AHRS_ALONG, choices=["ekf", "gnss", "none"])
+    ap.add_argument("--reacq-n", type=int, default=GNSS_REACQ_N, help="good fixes in a row to leave DR (fix reacq)")
+    ap.add_argument("--reacq-hdop", type=float, default=GNSS_REACQ_HDOP, help="max HDOP of a good fix (fix reacq)")
+    ap.add_argument("--vmax-margin", type=float, default=DR_VMAX_MARGIN, help="DR speed limit above the last GNSS speed, m/s")
+    ap.add_argument("--vmax-rate", type=float, default=DR_VMAX_RATE, help="DR speed limit growth, m/s per s of DR")
+    ap.add_argument("--vmin", type=float, default=DR_VMIN, help="DR lowest speed (reverse), m/s")
+    ap.add_argument("--ref-lat", type=float, default=1.75,
+                    help="latency of the GNSS positions used as the error reference, s (measured, not the filter's)")
+    args = ap.parse_args()
+    globals().update(AHRS_KP_MOVING=args.kp_moving, AHRS_KI=args.ki, GNSS_LAT_POS_S=args.lat_pos,
+                     GNSS_LAT_VEL_S=args.lat_vel, AHRS_ALONG=args.along,
+                     GNSS_REACQ_N=args.reacq_n, GNSS_REACQ_HDOP=args.reacq_hdop, DR_VMAX_MARGIN=args.vmax_margin,
+                     DR_VMAX_RATE=args.vmax_rate, DR_VMIN=args.vmin)
+    if args.no_reinit:
+        globals()["AHRS_REINIT_TILT_DEG"] = 999.0
+
+    nav = pd.read_csv(args.navlog)
+    imu = args.imu or args.navlog.with_name(args.navlog.name.replace("navlog_", "imuframes_")).with_suffix(".bin")
+    frames = load_frames(imu)
+    t0 = nav.time_s.iloc[0]
+    if args.start is not None:
+        t_start = t0 + args.start
+    else:
+        mc = nav[nav.get("mountcal_step", pd.Series(0, index=nav.index)) > 0]
+        t_start = (mc.time_s.max() + 1.0) if len(mc) else t0
+    fixes = set() if args.fixes == "none" else set(args.fixes.split(","))
+    outage = tuple(int(x) for x in args.outage_test.split(",")) if args.outage_test else None
+    rep = run(frames, nav, fixes, outage, t_start)
+    out = args.out or args.navlog.with_name(args.navlog.stem + "_replay_" + (args.fixes.replace(",", "+")) + ".csv")
+    rep.to_csv(out, index=False, float_format="%.6f")
+    print(f"fixes: {sorted(fixes) or 'none'}; outage test: {outage}; wrote {out}")
+    for k, v in metrics(rep, nav, t_start, args.ref_lat).items():
+        print(f"  {k:26s} {v:.3f}" if isinstance(v, float) else f"  {k:26s} {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

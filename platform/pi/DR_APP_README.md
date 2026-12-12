@@ -72,7 +72,8 @@ To run it by hand instead: `sudo systemctl stop dr_app; sudo ./load_dr_stack.sh 
 | `--udp HOST:PORT` | off | live frames to `imu_rotation_dashboard.py` on a laptop |
 | `--mount-cal` | off | start the mount calibration at power-up (no button) |
 | `--gyro-fs DPS` | 500 | gyro range (500 gives 17.5 mdps/LSB) |
-| `--gnss-latency S` | 0.10 | GNSS output delay compensated in the position update |
+| `--gnss-latency S` | 1.75 | GNSS **position** latency; the position is compared with the EKF state of that time (state history) |
+| `--gnss-vel-latency S` | 3.0 | GNSS **speed/course** latency (RMC). Both defaults were measured on the 2026-12-12 vehicle log; `tools/plot_dr_log.py` prints the estimate for every run - re-measure after changing the receiver's baud or messages |
 | `--gnss-pos-sigma M` | 1.5 | GNSS position noise (scaled up with HDOP) |
 | `--imu-log-hz N` | 50 | rate of `imuframes_*.bin` (0 = off) |
 | `--button-gpio N` / `--led-gpio N` / `--gpio-base N` | 26 / 13 / 0 | pins; `--gpio-base 512` on kernels ≥ 6.6 |
@@ -180,6 +181,7 @@ Main `navlog` columns:
 | `lat_deg`, `lon_deg`, `gnss_E`, `gnss_N`, `gnss_speed_mps`, `course_deg`, `hdop` | last GNSS fix |
 | `err_E`, `err_N`, `err_H` | DR minus GNSS (m); during `--outage-test` this is the DR error |
 | `gnss_used_pos`, `gnss_used_vel`, `gnss_reject`, `nis_pos`, `nis_vel`, `snap_applied` | GNSS usage and gating |
+| `reacq_active` | 1: a valid GNSS fix was held back after a DR period, waiting for 3 good fixes in a row |
 | `outage_s`, `outage_sim` | time since the last used GNSS; 1 while a test outage is active |
 | `zupt_active`, `zaru_active` | vehicle detected stationary |
 | `a_fwd_mps2`, `w_up_dps`, `roll_deg`, `pitch_deg`, `ahrs_yaw_deg` | IMU inputs to the filter, AHRS attitude |
@@ -260,7 +262,7 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | mount calibration fails "forward acceleration too small" | pull away more firmly, in a straight line, within 4 s of moving off |
 | mount calibration never leaves step 2 | the turn was not 150–210°, or the vehicle was not still for 5 s; short-press to skip |
 | many `GNSS reject: pos_jump` | multipath (buildings); expected occasionally; DR bridges them |
-| `snap_applied` repeating | DR and GNSS disagree persistently: check the mount calibration, or GNSS latency (`--gnss-latency`) |
+| `snap_applied` repeating | DR and GNSS disagree persistently: check the mount calibration, or GNSS latency (`--gnss-latency`, `--gnss-vel-latency`; compare with the estimate `tools/plot_dr_log.py` prints) |
 | button does nothing | pull-up missing (`gpio=26=ip,pu`), wrong pin, or kernel ≥ 6.6 needs `--gpio-base 512` |
 
 ## 10. Where to tune
@@ -270,8 +272,27 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | filter noise, ZUPT/ZARU strength, NIS gate, re-anchor count | `dr_nav_default_cfg()` in `dr_nav.c` |
 | stationary detection, mount-calibration thresholds | `STILL_*`, `MC_*` defines at the top of the app |
 | GNSS validation limits | `GNSS_*` / `MAX_GNSS_*` defines at the top of the app |
-| AHRS gains | `ahrs_kp` / `ahrs_ki` in `main()` (0.3 / 0: vehicle, bias from SFLP) |
+| leaving DR | `GNSS_REACQ_N` (3) fixes in a row with HDOP ≤ `GNSS_REACQ_HDOP` (3.0) and none rejected before GNSS is used again; debug log `GNSS re-acquired after ...` |
+| DR speed bound | while in NAV_DR the speed is held within [`DR_VMIN` −2, last GNSS speed + `DR_VMAX_MARGIN` 5] m/s; without it the integrated speed runs away within a minute. A drive that speeds up a lot during a long outage is under-estimated |
+| AHRS gains | `ahrs_kp` / `ahrs_ki` in `main()` (0.3 / 0: vehicle, bias from SFLP); `ahrs_kp_moving` 0.1 above 1 m/s, with the centripetal acceleration removed from the gravity reference |
 
 Known limits: planar navigation (altitude is logged from GNSS only); no wheel-speed input; no GNSS
 lever-arm correction (mount the antenna above the IMU if possible); the SFLP attitude is not used
 (see `test_app/README.md`).
+
+## Offline replay
+
+`tools/replay_dr.py` re-runs the navigation chain (AHRS, EKF, GNSS gating) on the PC from
+`imuframes_<stamp>.bin` + `navlog_<stamp>.csv` and writes a navlog-compatible CSV for
+`tools/plot_dr_log.py`. It is a Python port of `imu_fusion.c`, `dr_nav.c` and the app's fusion
+loop: keep it in step with the C code. Use it to try a change before a drive:
+
+```
+python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv                       # current code
+python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --fixes none          # pre-2026-12-12 behaviour
+python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --vmax-margin 3 --reacq-n 2   # try other limits
+python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --outage-test 60,20   # GNSS off 20 s per minute
+```
+
+It prints the error against the GNSS fixes (with the measured GNSS latency), the error at the end
+of each simulated outage, and how often the speed was negative.

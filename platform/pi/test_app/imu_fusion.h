@@ -82,6 +82,14 @@ typedef struct {
      * SFLP gravity output (or the accelerometer at rest). */
     uint32_t sflp_err_n;
     float    sflp_err_ema_deg;
+
+    /* Vehicle motion for the AHRS accelerometer correction (imu_fusion_set_motion).
+     * Without it the AHRS takes every acceleration for gravity: on the 2026-12-12
+     * vehicle log the pitch followed the forward acceleration and the gravity-
+     * removed forward accel kept only 44 % of the real acceleration. */
+    bool     motion_valid;
+    float    motion_speed_mps;
+    float    kp_moving;
 } imu_fusion_t;
 
 typedef struct {
@@ -116,6 +124,14 @@ void imu_fusion_init(imu_fusion_t *f, float mount_R_bv[3][3], float kp, float ki
 /* Replace the sensor->vehicle rotation at runtime (mount calibration).
  * Restarts the AHRS and the SFLP checks, which depend on the frame. */
 void imu_fusion_set_mount(imu_fusion_t *f, float mount_R_bv[3][3]);
+
+/* Optional, call before every imu_fusion_update(): forward speed (m/s, >= 0) of
+ * the vehicle. The AHRS then removes the centripetal acceleration (speed x yaw
+ * rate) from the accelerometer before using it as the gravity reference, and
+ * uses kp_moving instead of kp above IMU_AHRS_MOVING_SPEED. Not calling it keeps
+ * the plain AHRS (bench, streamer). */
+#define IMU_AHRS_MOVING_SPEED 1.0f
+void imu_fusion_set_motion(imu_fusion_t *f, float speed_mps, float kp_moving);
 
 void imu_fusion_update(imu_fusion_t *f,
                        const imu_sflp_input_t *in,
