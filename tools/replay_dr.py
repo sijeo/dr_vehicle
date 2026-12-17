@@ -37,6 +37,9 @@ Keep it in step with the C code when either changes.
          a DR speed stuck near 0 gave the fast gain, which took the next pull-away as tilt)
   norev  while dead-reckoning the speed stays >= 0 unless a stop was detected since the last
          forward speed measurement (a vehicle stops before it reverses)
+  badr   at the start of dead-reckoning ba is set to its long-term mean (BA_LT_S, learnt with GNSS)
+         instead of the current value, which follows the AHRS tilt transients
+  nopos  speed-only pseudo-measurements (turn speed, DR speed bound) do not move the position
   still  stationary detector thresholds for an idling engine (acc std 0.20, gyro 0.5 / 0.4 dps)
   rawacc a_fwd = vehicle-frame forward accelerometer (gravity from mount/road pitch -> EKF ba)
          instead of the AHRS gravity-removed level accel
@@ -99,6 +102,9 @@ STILL2_ACC_STD, STILL2_GYRO_DPS, STILL2_GYRO_DPS_NO_GNSS = 0.20, 0.5, 0.4
 # |w| > 10 dps against GNSS speed: median error 0.7 m/s, ratio median 0.87-0.92
 TURN_W_MIN_DPS, TURN_WIN_S, TURN_SIGMA, TURN_SIGMA_REL, TURN_SCALE = 4.0, 1.0, 0.2, 0.05, 1.0
 TURN_ACC_SIGMA = 0.08       # m/s^2: lateral accel error (bank, roll), adds sigma_a / |w|
+RW_BA = 0.002               # EKF ba random walk, m/s^2/sqrt(s) (C: dr_nav_default_cfg rw_ba)
+BA_LT_S = 300.0             # fix "badr": time constant of the long-term ba mean used in DR
+OUT_TAU_S = 2.0             # output smoothing time constant, s (0: output = filter state; C: OUT_TAU_S)
 KPMOVE_DR_ONLY = True       # fix kpmove only while dead-reckoning
 TURN_ALWAYS = False         # also with GNSS (default: dead-reckoning only)
 MOUNT_CORR = None           # --mount-corr roll,pitch,yaw (deg): extra rotation of the vehicle frame
@@ -272,7 +278,7 @@ class DrNav:
     def __init__(self, fix_ekf: bool):
         self.fix = fix_ekf
         self.sigma_acc, self.sigma_gyro, self.sigma_slip = 0.15, 0.05 * D2R, 0.05
-        self.rw_bg, self.rw_ba, self.rw_sg = 0.0005 * D2R, 0.002, 1e-5
+        self.rw_bg, self.rw_ba, self.rw_sg = 0.0005 * D2R, RW_BA, 1e-5
         self.zupt_sigma, self.zaru_sigma, self.nis_gate, self.reanchor_after = 0.02, 0.01 * D2R, 13.8, 5
         self.x = np.zeros(NX)
         self.P = np.zeros((NX, NX))
@@ -331,7 +337,7 @@ class DrNav:
         if not self.aligned and self.P[PSI, PSI] > math.pi ** 2:
             self.P[PSI, PSI] = math.pi ** 2
 
-    def _kf(self, H, y, R, apply):
+    def _kf(self, H, y, R, apply, frozen=()):
         PHt = self.P @ H.T
         S = H @ PHt + np.diag(R)
         try:
@@ -342,6 +348,8 @@ class DrNav:
         if not apply:
             return nis
         K = PHt @ Si
+        for i in frozen:                        # suboptimal gain: these states keep their value
+            K[i, :] = 0.0                       # (Joseph form below stays consistent)
         self.x += K @ y
         self.x[PSI] = wrap_pi(self.x[PSI])
         A = np.eye(NX) - K @ H
@@ -396,7 +404,7 @@ class DrNav:
         self._kf(H, y, R, True)
         return APPLIED, nis
 
-    def update_speed(self, speed, sigma):
+    def update_speed(self, speed, sigma, frozen=()):
         H = np.zeros((1, NX))
         if self.fix and speed > 1.0:            # a road vehicle drives forward
             H[0, V] = 1.0
@@ -405,7 +413,7 @@ class DrNav:
             sgn = -1.0 if self.x[V] < 0 else 1.0
             H[0, V] = sgn
             y = np.array([speed - abs(self.x[V])])
-        self._kf(H, y, np.array([sigma * sigma]), True)
+        self._kf(H, y, np.array([sigma * sigma]), True, frozen)
         return APPLIED
 
     def update_zupt(self):
@@ -456,6 +464,10 @@ def run(frames, nav, fixes, outage, t_start):
     fix_tilt = "tiltcomp" in fixes
     fix_turn = "turn" in fixes
     fix_kpmove, fix_norev = "kpmove" in fixes, "norev" in fixes
+    fix_badr = "badr" in fixes
+    fix_nopos = "nopos" in fixes
+    out_off = None
+    ba_lt, was_dr = None, False
     tw = dict(ay=0.0, w=0.0, T=0.0, wmin=1e9, wmax=-1e9)   # turn-speed window (fix turn)
     n_turn = 0
     tilt_hat = 0.0                                  # modelled AHRS pitch absorption, rad (fix tiltcomp)
@@ -546,6 +558,8 @@ def run(frames, nav, fixes, outage, t_start):
         acc_ahrs, kp = a, AHRS_KP
         if fix_ahrs:
             spd = G["last"]["speed"] if (gnss_recent and not fix_delay) else abs(nav_f.x[V])
+            if fix_delay and not nav_f.aligned:
+                spd = 0.0                             # C: no filter speed before alignment
             if AHRS_ALONG == "gnss":
                 al = a_long if gnss_recent else 0.0
             elif AHRS_ALONG == "ekf" and len(hist_t) > 60:
@@ -614,6 +628,7 @@ def run(frames, nav, fixes, outage, t_start):
             G["may_rev"] = True
         # ---- navigation ----
         nav_f.predict(a_fwd, w_up, dt)
+        p_pred = nav_f.x[[PE, PN]].copy()
         hist_t.append(t); hist_x.append(nav_f.x[[PE, PN, V, PSI]].copy())
         if hist_t[0] < t - GNSS_HIST_S - 1.0:
             cut = int(np.searchsorted(hist_t, t - GNSS_HIST_S))
@@ -690,6 +705,14 @@ def run(frames, nav, fixes, outage, t_start):
                         if spd_g > 1.0:
                             G["may_rev"] = False
                 shift_hist(xb)
+        # ---- long-term ba (fix badr) ----
+        if fix_badr and nav_f.aligned and dt > 0:
+            now_dr = G["t_last_used"] > 0 and t - G["t_last_used"] >= GNSS_TIMEOUT_S
+            if not now_dr:
+                ba_lt = nav_f.x[BA] if ba_lt is None else ba_lt + min(dt / BA_LT_S, 1.0) * (nav_f.x[BA] - ba_lt)
+            elif not was_dr and ba_lt is not None:
+                nav_f.x[BA] = ba_lt
+            was_dr = now_dr
         # ---- speed from the turn rate (centripetal: a_lat = v * w) ----
         if fix_turn and 0 < dt <= 0.05:
             tw["ay"] += a_lvl[1] * dt; tw["w"] += w_up * dt; tw["T"] += dt
@@ -702,7 +725,8 @@ def run(frames, nav, fixes, outage, t_start):
                     vt = TURN_SCALE * ay / w
                     if 1.0 < vt < MAX_GNSS_SPEED_MPS:
                         xb = nav_f.x.copy()
-                        nav_f.update_speed(vt, math.hypot(TURN_SIGMA + TURN_SIGMA_REL * vt, TURN_ACC_SIGMA / abs(w)))
+                        nav_f.update_speed(vt, math.hypot(TURN_SIGMA + TURN_SIGMA_REL * vt, TURN_ACC_SIGMA / abs(w)),
+                                           (PE, PN) if fix_nopos else ())
                         shift_hist(xb)
                         used["turn"] = vt; n_turn += 1
                         G["may_rev"] = False
@@ -719,8 +743,16 @@ def run(frames, nav, fixes, outage, t_start):
             if lim is not None:
                 xb = nav_f.x.copy()
                 H = np.zeros((1, NX)); H[0, V] = 1.0
-                nav_f._kf(H, np.array([lim - v]), np.array([DR_VLIMIT_SIGMA ** 2]), True)
+                nav_f._kf(H, np.array([lim - v]), np.array([DR_VLIMIT_SIGMA ** 2]), True, (PE, PN) if fix_nopos else ())
                 shift_hist(xb)
+        # ---- smoothed output: corrections blended in over OUT_TAU_S, re-anchors jump ----
+        if OUT_TAU_S > 0 and nav_f.positioned:
+            if used["snap"] or out_off is None:
+                out_off = np.zeros(2)
+            else:
+                out_off += nav_f.x[[PE, PN]] - p_pred
+                out_off *= math.exp(-dt / OUT_TAU_S) if dt > 0 else 1.0
+        p_out = nav_f.x[[PE, PN]] - (out_off if out_off is not None else 0.0)
         if not nav_f.positioned:
             mode = "WAIT_GNSS"
         elif not nav_f.aligned:
@@ -731,14 +763,14 @@ def run(frames, nav, fixes, outage, t_start):
         if t - t_log >= 0.1:
             t_log = t
             gm = G["last"]
-            lat = lat0 + nav_f.x[PN] / mlat * R2D if nav_f.positioned else np.nan
-            lon = lon0 + nav_f.x[PE] / mlon * R2D if nav_f.positioned else np.nan
+            lat = lat0 + p_out[1] / mlat * R2D if nav_f.positioned else np.nan
+            lon = lon0 + p_out[0] / mlon * R2D if nav_f.positioned else np.nan
             ok = gm is not None and gm["reject"] == 0 and nav_f.positioned
             eE = nav_f.x[PE] - gm["e"] if ok else np.nan
             eN = nav_f.x[PN] - gm["n"] if ok else np.nan
             sim = bool(outage) and in_outage(t, t_start, outage)
             rows.append(dict(
-                time_s=t, mode=mode, ekf_lat=lat, ekf_lon=lon, E=nav_f.x[PE], N=nav_f.x[PN], speed_mps=nav_f.x[V],
+                time_s=t, mode=mode, ekf_lat=lat, ekf_lon=lon, E=nav_f.x[PE], N=nav_f.x[PN], E_out=p_out[0], N_out=p_out[1], speed_mps=nav_f.x[V],
                 heading_enu_deg=nav_f.x[PSI] * R2D, heading_cog_deg=(450 - nav_f.x[PSI] * R2D) % 360,
                 bg_dps=nav_f.x[BG] * R2D, ba_mps2=nav_f.x[BA], sg=nav_f.x[SG],
                 gnss_fix=int(gm["have_fix"]) if gm else 0, gnss_fresh=used["fresh"],
@@ -882,6 +914,9 @@ def main() -> int:
     ap.add_argument("--turn-scale", type=float, default=TURN_SCALE, help="fix turn: scale on a_lat / w")
     ap.add_argument("--turn-acc-sigma", type=float, default=TURN_ACC_SIGMA, help="fix turn: lateral accel sigma, m/s2")
     ap.add_argument("--kpmove-always", action="store_true", help="fix kpmove: also while GNSS is used")
+    ap.add_argument("--rw-ba", type=float, default=RW_BA, help="EKF ba random walk")
+    ap.add_argument("--ba-lt", type=float, default=BA_LT_S, help="fix badr: long-term ba time constant, s")
+    ap.add_argument("--out-tau", type=float, default=OUT_TAU_S, help="output smoothing time constant, s")
     ap.add_argument("--turn-always", action="store_true", help="fix turn: also while GNSS is used")
     ap.add_argument("--ref-lat", type=float, default=1.75,
                     help="latency of the GNSS positions used as the error reference, s (measured, not the filter's)")
@@ -894,7 +929,8 @@ def main() -> int:
     globals()["AHRS_AGATE_MPS2"] = args.agate
     globals()["TILT_LEAK_S"] = args.tilt_leak
     globals().update(TURN_W_MIN_DPS=args.turn_w, TURN_SIGMA=args.turn_sigma, TURN_SIGMA_REL=args.turn_rel,
-                     TURN_SCALE=args.turn_scale, TURN_ACC_SIGMA=args.turn_acc_sigma, TURN_ALWAYS=args.turn_always, KPMOVE_DR_ONLY=not args.kpmove_always)
+                     TURN_SCALE=args.turn_scale, TURN_ACC_SIGMA=args.turn_acc_sigma, TURN_ALWAYS=args.turn_always, KPMOVE_DR_ONLY=not args.kpmove_always,
+                     RW_BA=args.rw_ba, BA_LT_S=args.ba_lt, OUT_TAU_S=args.out_tau)
     if args.mount_corr:
         globals()["MOUNT_CORR"] = tuple(float(x) for x in args.mount_corr.split(","))
     if args.no_reinit:

@@ -203,7 +203,31 @@ void imu_fusion_init(imu_fusion_t *f, float mount_R_bv[3][3], float kp, float ki
 }
 
 void imu_fusion_set_mount(imu_fusion_t *f, float mount_R_bv[3][3]) {
+    /* Keep the attitude, rotated into the new vehicle frame, instead of a restart
+     * from one accelerometer sample: the mount calibration finishes while the
+     * vehicle pulls away, and a restart then took the acceleration for tilt
+     * (2026-12-17 14-58-13: pitch -14.6 deg, ~50 s to settle).
+     * v_new = Rn s = Rn R_old^T v_old = D v_old, so R_wv_new = R_wv_old D^T. */
+    float q[4], R_old[3][3], R_wv[3][3], D[3][3], R_new[3][3];
+    bool keep = f->ahrs.initialized;
+    int r, c, k;
+    memcpy(q, f->ahrs.q, sizeof(q));
+    memcpy(R_old, f->mount_R_bv, sizeof(R_old));
     imu_fusion_init(f, mount_R_bv, f->ahrs.kp, f->ahrs.ki);
+    if (!keep) return;
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 3; c++) {
+            D[r][c] = 0.0f;
+            for (k = 0; k < 3; k++) D[r][c] += mount_R_bv[r][k] * R_old[c][k];
+        }
+    quat_to_mat(q, R_wv);
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 3; c++) {
+            R_new[r][c] = 0.0f;
+            for (k = 0; k < 3; k++) R_new[r][c] += R_wv[r][k] * D[c][k];
+        }
+    mat_to_quat(R_new, f->ahrs.q);
+    f->ahrs.initialized = true;
 }
 
 void imu_fusion_set_motion(imu_fusion_t *f, float speed_mps, float kp_moving) {

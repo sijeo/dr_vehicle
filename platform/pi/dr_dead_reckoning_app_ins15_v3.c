@@ -98,6 +98,14 @@
  * Replay, 15 s / 30 s outages: median end error lower on all 4 logs; that
  * outage 103 -> 7 m. Sigma: TURN_SIGMA + TURN_SIGMA_REL*v, combined with
  * TURN_ACC_SIGMA / |w| (lateral accel error from road bank / roll). */
+/* Output smoothing: the position shown (navlog ekf_lat/ekf_lon -> KML) takes each
+ * filter correction in over OUT_TAU_S instead of in one step; the filter state
+ * (E, N columns, saved state) is unchanged. Corrections come from every GNSS fix
+ * (~0.35 m) and, in DR, from speed updates (turn speed, speed bound), which move
+ * the position by (speed change) x (time since GNSS): up to 35 m at a turn.
+ * Replay, 3 drives: output steps > 5 m/s^2 -85 %, output within 0.6 m (median)
+ * of the state. Re-anchors are shown at once. */
+#define OUT_TAU_S              2.0
 #define TURN_W_MIN_DPS         4.0
 #define TURN_WIN_S             1.0
 #define TURN_SIGMA             0.2     /* m/s */
@@ -758,6 +766,8 @@ static void *imu_thread(void *arg) {
     bool gb_init = false, was_still = false;
     double tw_ay = 0, tw_w = 0, tw_T = 0, tw_wmin = 1e9, tw_wmax = -1e9;   /* turn-speed window */
     int still_w_n = 0, last_marker = 0;
+    double out_off[2] = { 0.0, 0.0 }, p_pred[2] = { 0.0, 0.0 };   /* output smoothing */
+    bool out_init = false, have_pred = false;
     bool moved_since_start = false, zupt_now = false, zaru_now = false;
     uint8_t frame[IMU_WIRE_V2_FRAME_SIZE];
 
@@ -810,7 +820,9 @@ static void *imu_thread(void *arg) {
         g_ref = (A->pl.cal.valid && A->pl.cal.boot_acc_norm_mean > 1.0f) ? A->pl.cal.boot_acc_norm_mean
                                                                           : A->cfg.gravity_mps2;
         /* vehicle speed for the AHRS (centripetal compensation, lower gain while moving) */
-        imu_fusion_set_motion(&A->fu, (float)fabs(A->nav.x[DR_V]), A->o.ahrs_kp_moving);
+        /* before alignment the filter speed is an unbounded integral (2026-12-17 14-58-13:
+         * -36 m/s while waiting for GNSS), which kept the slow gain on a wrong tilt */
+        imu_fusion_set_motion(&A->fu, A->nav.aligned ? (float)fabs(A->nav.x[DR_V]) : 0.0f, A->o.ahrs_kp_moving);
         /* in DR the speed above is the filter's own: when it has drifted to ~0 while the
          * vehicle moves, the fast gain would take the next pull-away as tilt. Moving gain
          * unless the stop detector says stationary (t_prev, was_still: previous sample). */
@@ -898,6 +910,7 @@ static void *imu_thread(void *arg) {
          * bg / ba, so a parked vehicle keeps its heading while ZARU/ZUPT tune them. */
         if (A->imu_ok) {
             dr_nav_predict(&A->nav, a_fwd, w_up, dt);
+            p_pred[0] = A->nav.x[DR_PE]; p_pred[1] = A->nav.x[DR_PN]; have_pred = true;
             nav_hist_push(t, &A->nav);
         }
 
@@ -1092,13 +1105,26 @@ static void *imu_thread(void *arg) {
             t_imu_log = t;
             if (imu_wire_encode_v2(&out, &A->pl.cal, &fo, frame, sizeof(frame), &fsz) == 0) fwrite(frame, 1, fsz, A->imubin);
         }
+        /* output smoothing: what the updates of this sample moved is blended in */
+        if (A->nav.positioned && have_pred) {
+            if (G.snap || !out_init) {
+                out_off[0] = out_off[1] = 0.0;
+                out_init = true;
+            } else {
+                double k = dt > 0.0 ? exp(-dt / OUT_TAU_S) : 1.0;
+                out_off[0] = (out_off[0] + A->nav.x[DR_PE] - p_pred[0]) * k;
+                out_off[1] = (out_off[1] + A->nav.x[DR_PN] - p_pred[1]) * k;
+            }
+        }
+        have_pred = false;
         if (A->navlog && t - t_nav_log >= 1.0 / A->o.nav_log_hz) {
             double lat = NAN, lon = NAN, eE = NAN, eN = NAN, eH = NAN, outage = 0;
             const gnss_meas_t *gm = &G.last;
             bool outage_sim = A->o.outage_period_s > 0 && t_imu_ready > 0 &&
                               fmod(t - t_imu_ready, A->o.outage_period_s) > A->o.outage_period_s - A->o.outage_len_s;
             t_nav_log = t;
-            if (A->origin_set && A->nav.positioned) en_to_ll(A, A->nav.x[DR_PE], A->nav.x[DR_PN], &lat, &lon);
+            if (A->origin_set && A->nav.positioned)
+                en_to_ll(A, A->nav.x[DR_PE] - out_off[0], A->nav.x[DR_PN] - out_off[1], &lat, &lon);
             if (G.have_last && gm->reject == 0 && A->nav.positioned) {
                 eE = A->nav.x[DR_PE] - gm->e; eN = A->nav.x[DR_PN] - gm->n; eH = hypot(eE, eN);
             }

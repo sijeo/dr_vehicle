@@ -200,6 +200,7 @@ Main `navlog` columns:
 | `bg_dps`, `ba_mps2`, `sg` | yaw-rate bias, forward accel bias, yaw-rate scale error |
 | `sig_pos_m`, `sig_heading_deg` | filter 1-σ position / heading uncertainty |
 | `lat_deg`, `lon_deg`, `gnss_E`, `gnss_N`, `gnss_speed_mps`, `course_deg`, `hdop` | last GNSS fix |
+| `ekf_lat`, `ekf_lon` vs `E`, `N` | `ekf_lat/lon` (KML) is the smoothed output: each correction is blended in over `OUT_TAU_S` (2 s), re-anchors at once; `E`, `N` are the filter state |
 | `err_E`, `err_N`, `err_H` | DR minus GNSS (m); during `--outage-test` this is the DR error |
 | `gnss_used_pos`, `gnss_used_vel`, `gnss_reject`, `nis_pos`, `nis_vel`, `snap_applied` | GNSS usage and gating |
 | `reacq_active` | 1: a valid GNSS fix was held back after a DR period, waiting for 3 good fixes in a row |
@@ -287,6 +288,9 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | GNSS fixes arrive every ~1.12 s, latency 1.75–3 s | the receiver produces more NMEA than the UART carries and falls behind (it drops ~1 epoch in 9). Raise the baud rate or switch off GSV/GSA/GLL/VTG on the receiver; then re-measure the latency with `plot_dr_log.py` |
 | NAV_DR turns at the right angle but too early/late (passes the junction, then runs parallel to the road) | along-track speed error, usually after hard braking or accelerating at the outage start (the AHRS takes part of it as tilt). Turns correct it (`turn_speed_mps`); a straight outage cannot be corrected without a wheel-speed input |
 | NAV_DR runs backwards / stands still after a slow U-turn | speed lost in the slow turn and the pull-away after it (fixed 2026-12-17: turn update independent of the DR speed, AHRS moving gain in DR, no reversing without a stop). A long straight outage right after a U-turn still drifts: the pull-away is partly taken as tilt |
+| pitch jumps to ~-15° when the mount calibration finishes | fixed 2026-12-17: the new mount rotates the AHRS attitude instead of restarting it from one (accelerating) sample; before alignment the AHRS gets no filter speed |
+| NAV_DR far too slow after a hard pull-away / too fast after hard braking (60 s outages) | the AHRS takes part of a sustained acceleration as tilt and the EKF `ba` held at the outage start is a transient value; turns correct the speed, straights cannot. Tested and rejected (2026-12-17, 3 drives): long-term ba in DR, other ba random walk, raw accelerometer, longitudinal AHRS compensation, vibration-based speed |
+| track jagged at turns in the KML (heading right) | filter corrections shown in one step: every GNSS fix (~0.35 m) and, in NAV_DR, turn-speed updates move the position by (speed change) × (time since GNSS), up to 35 m. Smoothed since 2026-12-17 (`OUT_TAU_S`); logs from before show it |
 | many `GNSS reject: pos_jump` | multipath (buildings); expected occasionally; DR bridges them |
 | `snap_applied` repeating | DR and GNSS disagree persistently: check the mount calibration, or GNSS latency (`--gnss-latency`, `--gnss-vel-latency`; compare with the estimate `tools/plot_dr_log.py` prints) |
 | button does nothing | pull-up missing (`gpio=26=ip,pu`), wrong pin, or kernel ≥ 6.6 needs `--gpio-base 512` |
