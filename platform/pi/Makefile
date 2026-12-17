@@ -43,16 +43,16 @@ test_neo6m: test_app/test_neo6m_gnss_serdev.c
 	$(CC) --sysroot=$(SYSROOT) -O2 -Wall -Wextra -I$(CORE_DIR) -o test_neo6m_gnss_serdev $< $(CORE_SRCS) -lm -lpthread
 
 deploy:
-	scp *.ko sijeo@10.197.22.7:/home/sijeo/dr_vehicle/
+	scp *.ko sijeo@10.225.251.7:/home/sijeo/dr_vehicle/
 
 deploy_app:
-	scp dr_dead_reckoning_app sijeo@10.197.22.7:/home/sijeo/dr_vehicle/
+	scp dr_dead_reckoning_app sijeo@10.225.251.7:/home/sijeo/dr_vehicle/
 
 deploy_app_2:
-	scp dr_dead_reckoning_app_ins15 sijeo@10.197.22.7:/home/sijeo/dr_vehicle/
+	scp dr_dead_reckoning_app_ins15 sijeo@10.225.251.7:/home/sijeo/dr_vehicle/
 	
 deploy_test:
-	scp test_app/imu_streamer sijeo@10.81.69.7:/home/sijeo/dr_vehicle/
+	scp test_app/imu_streamer sijeo@10.225.251.7:/home/sijeo/dr_vehicle/
 
 # DR app + loader script + systemd unit (PI_HOST=user@ip to override)
 PI_HOST ?= sijeo@10.197.22.7
