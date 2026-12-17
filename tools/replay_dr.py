@@ -30,6 +30,9 @@ Keep it in step with the C code when either changes.
          its 20 s mean by > AHRS_AGATE_MPS2)
   tiltcomp  add back the pitch the AHRS absorbed from accelerations: (kp/g) * integral(a_fwd)
   rough  no AHRS tilt correction on rough road (accelerometer std > AHRS_ROUGH_ACC_STD)
+  turn   while dead-reckoning, speed measured in turns: v = level lateral accel / yaw rate
+         (1 s means, |yaw rate| > TURN_W_MIN_DPS, no sign change); the speed from a_fwd drifts
+         when the AHRS absorbs braking as tilt, a turn gives it back
   still  stationary detector thresholds for an idling engine (acc std 0.20, gyro 0.5 / 0.4 dps)
   rawacc a_fwd = vehicle-frame forward accelerometer (gravity from mount/road pitch -> EKF ba)
          instead of the AHRS gravity-removed level accel
@@ -88,6 +91,11 @@ TILT_LEAK_S = 300.0
 # fix "still": stationary detector from the 2026-12-12 evening logs (engine idling: acc std p90
 # 0.10-0.15 at stops; gyro norm p97 0.35-0.45 at stops, p1 0.25-0.29 moving)
 STILL2_ACC_STD, STILL2_GYRO_DPS, STILL2_GYRO_DPS_NO_GNSS = 0.20, 0.5, 0.4
+# fix "turn": centripetal speed v = a_lat / w in turns. 2026-12-12 evening drives, 1 s means with
+# |w| > 10 dps against GNSS speed: median error 0.7 m/s, ratio median 0.87-0.92
+TURN_W_MIN_DPS, TURN_WIN_S, TURN_SIGMA, TURN_SIGMA_REL, TURN_SCALE = 4.0, 1.0, 0.2, 0.05, 1.0
+TURN_ACC_SIGMA = 0.08       # m/s^2: lateral accel error (bank, roll), adds sigma_a / |w|
+TURN_ALWAYS = False         # also with GNSS (default: dead-reckoning only)
 MOUNT_CORR = None           # --mount-corr roll,pitch,yaw (deg): extra rotation of the vehicle frame
 
 
@@ -441,6 +449,9 @@ def run(frames, nav, fixes, outage, t_start):
     fix_rough, fix_still = "rough" in fixes, "still" in fixes
     fix_agate = "agate" in fixes
     fix_tilt = "tiltcomp" in fixes
+    fix_turn = "turn" in fixes
+    tw = dict(ay=0.0, w=0.0, T=0.0, wmin=1e9, wmax=-1e9)   # turn-speed window (fix turn)
+    n_turn = 0
     tilt_hat = 0.0                                  # modelled AHRS pitch absorption, rad (fix tiltcomp)
     kp_applied = 0.0
     a_lp = np.zeros(2)                              # slow mean of the level horizontal accel (fix agate)
@@ -666,6 +677,22 @@ def run(frames, nav, fixes, outage, t_start):
                         used["vel"] = 1; G["t_last_used"] = t
                         G["v_ref"] = spd_g
                 shift_hist(xb)
+        # ---- speed from the turn rate (centripetal: a_lat = v * w) ----
+        if fix_turn and 0 < dt <= 0.05:
+            tw["ay"] += a_lvl[1] * dt; tw["w"] += w_up * dt; tw["T"] += dt
+            tw["wmin"] = min(tw["wmin"], w_up); tw["wmax"] = max(tw["wmax"], w_up)
+            if tw["T"] >= TURN_WIN_S:
+                ay, w = tw["ay"] / tw["T"], tw["w"] / tw["T"]
+                in_dr = G["t_last_used"] > 0 and t - G["t_last_used"] >= GNSS_TIMEOUT_S
+                if (nav_f.aligned and (in_dr or TURN_ALWAYS) and tw["wmin"] * tw["wmax"] > 0
+                        and abs(w) > TURN_W_MIN_DPS * D2R and nav_f.x[V] > 1.0):
+                    vt = TURN_SCALE * ay / w
+                    if 1.0 < vt < MAX_GNSS_SPEED_MPS:
+                        xb = nav_f.x.copy()
+                        nav_f.update_speed(vt, math.hypot(TURN_SIGMA + TURN_SIGMA_REL * vt, TURN_ACC_SIGMA / abs(w)))
+                        shift_hist(xb)
+                        used["turn"] = vt; n_turn += 1
+                tw = dict(ay=0.0, w=0.0, T=0.0, wmin=1e9, wmax=-1e9)
         # ---- speed limit while dead-reckoning ----
         if (fix_vlimit and nav_f.aligned and G["v_ref"] is not None and G["t_last_used"] > 0
                 and t - G["t_last_used"] >= GNSS_TIMEOUT_S and t - G["t_vlim"] >= 0.1):
@@ -705,13 +732,13 @@ def run(frames, nav, fixes, outage, t_start):
                 hdop=gm["hdop"] if gm else np.nan, gnss_E=gm["e"] if gm else np.nan, gnss_N=gm["n"] if gm else np.nan,
                 err_E=eE, err_N=eN, err_H=math.hypot(eE, eN) if ok else np.nan,
                 gnss_reject=used["reject"], gnss_used_pos=used["pos"], gnss_used_vel=used["vel"],
-                snap_applied=used["snap"], reacq_active=used["reacq"], nis_pos=used.get("nis_pos", np.nan),
+                snap_applied=used["snap"], reacq_active=used["reacq"], turn_speed=used.get("turn", np.nan), nis_pos=used.get("nis_pos", np.nan),
                 outage_s=(t - G["t_last_used"]) if nav_f.aligned and G["t_last_used"] > 0 else 0.0,
                 outage_sim=int(sim), zupt_active=int(zupt_now or still), a_fwd_mps2=a_fwd, w_up_dps=w_up * R2D,
                 pitch_deg=-math.asin(max(-1.0, min(1.0, R[2, 0]))) * R2D, roll_deg=math.atan2(R[2, 1], R[2, 2]) * R2D))
             used = dict(pos=0, vel=0, snap=0, reject=0, fresh=0, reacq=0, nis_pos=used.get("nis_pos", np.nan))
     out = pd.DataFrame(rows)
-    out.attrs.update(reanchors=nav_f.n_reanchor, realigns=nav_f.n_realign, held=G["n_held"])
+    out.attrs.update(reanchors=nav_f.n_reanchor, realigns=nav_f.n_realign, held=G["n_held"], turn_updates=n_turn)
     return out
 
 
@@ -777,13 +804,15 @@ def metrics(rep: pd.DataFrame, nav: pd.DataFrame, t_start: float, ref_lat: float
         if errs:
             out.update(outages_n=len(errs), outage_end_err_median=float(np.median(errs)),
                        outage_end_err_p90=float(np.percentile(errs, 90)),
-                       outage_err_pct_median=float(np.median(pcts)))
+                       outage_err_pct_median=float(np.median(pcts)),
+                       outage_end_errs=",".join(f"{e:.0f}" for e in errs))
     nv = r[r.time_s < t_end_gnss]
     out["neg_speed_pct"] = float(100 * np.mean(nv.speed_mps < -0.5))
     out["nav_dr_pct"] = float(100 * np.mean(nv["mode"] == "NAV_DR"))
     out["reanchors"] = rep.attrs.get("reanchors", 0)
     out["realigns"] = rep.attrs.get("realigns", 0)
     out["reacq_held"] = rep.attrs.get("held", 0)
+    out["turn_updates"] = rep.attrs.get("turn_updates", 0)
     # a_fwd vs GNSS acceleration (5 s windows)
     gg = nav[nav.gnss_fresh == 1]
     gg = gg[(gg.gnss_speed_mps.diff() != 0) | (gg.course_deg.diff() != 0)]
@@ -811,7 +840,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("navlog", type=Path)
     ap.add_argument("--imu", type=Path, default=None, help="imuframes .bin (default: from the navlog name)")
-    ap.add_argument("--fixes", default="gnss,delay,ahrs,ekf,reacq,vlimit,bias,recent,still")
+    ap.add_argument("--fixes", default="gnss,delay,ahrs,ekf,reacq,vlimit,bias,recent,still,turn")
     ap.add_argument("--outage-test", default=None,
                     help="P,L: ignore GNSS for L s every P s; 'log': the outages the logged run simulated")
     ap.add_argument("--start", type=float, default=None,
@@ -832,6 +861,12 @@ def main() -> int:
     ap.add_argument("--vmax-margin", type=float, default=DR_VMAX_MARGIN, help="DR speed limit above the last GNSS speed, m/s")
     ap.add_argument("--vmax-rate", type=float, default=DR_VMAX_RATE, help="DR speed limit growth, m/s per s of DR")
     ap.add_argument("--vmin", type=float, default=DR_VMIN, help="DR lowest speed (reverse), m/s")
+    ap.add_argument("--turn-w", type=float, default=TURN_W_MIN_DPS, help="fix turn: min yaw rate, dps")
+    ap.add_argument("--turn-sigma", type=float, default=TURN_SIGMA, help="fix turn: speed sigma, m/s (+ rel * v)")
+    ap.add_argument("--turn-rel", type=float, default=TURN_SIGMA_REL, help="fix turn: relative speed sigma")
+    ap.add_argument("--turn-scale", type=float, default=TURN_SCALE, help="fix turn: scale on a_lat / w")
+    ap.add_argument("--turn-acc-sigma", type=float, default=TURN_ACC_SIGMA, help="fix turn: lateral accel sigma, m/s2")
+    ap.add_argument("--turn-always", action="store_true", help="fix turn: also while GNSS is used")
     ap.add_argument("--ref-lat", type=float, default=1.75,
                     help="latency of the GNSS positions used as the error reference, s (measured, not the filter's)")
     args = ap.parse_args()
@@ -842,6 +877,8 @@ def main() -> int:
     globals()["AHRS_ROUGH_ACC_STD"] = args.rough_std
     globals()["AHRS_AGATE_MPS2"] = args.agate
     globals()["TILT_LEAK_S"] = args.tilt_leak
+    globals().update(TURN_W_MIN_DPS=args.turn_w, TURN_SIGMA=args.turn_sigma, TURN_SIGMA_REL=args.turn_rel,
+                     TURN_SCALE=args.turn_scale, TURN_ACC_SIGMA=args.turn_acc_sigma, TURN_ALWAYS=args.turn_always)
     if args.mount_corr:
         globals()["MOUNT_CORR"] = tuple(float(x) for x in args.mount_corr.split(","))
     if args.no_reinit:

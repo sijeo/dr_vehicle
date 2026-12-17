@@ -89,6 +89,20 @@
 #define DR_VMAX_MARGIN         5.0     /* m/s: DR speed held below the last GNSS speed + this */
 #define DR_VMIN               -2.0     /* m/s: and above this (slow reversing) */
 #define DR_VLIMIT_SIGMA        0.3     /* m/s: strength of that bound */
+/* Speed from turns while dead-reckoning: in a turn the level lateral accel is
+ * v * w, so v = a_lat / w (1 s means, yaw rate above TURN_W_MIN_DPS, no sign
+ * change). The DR speed is the integral of a_fwd, which drifts when the AHRS
+ * absorbs braking/accelerating as tilt (2026-12-12 21-27-57: 8 m/s for a real
+ * 5 m/s, the DR passed the junction); a turn measures it again. Against GNSS
+ * on the 2026-12-12 drives: median error 0.7 m/s (|w| > 10 dps), ratio 1.0.
+ * Replay, 15 s / 30 s outages: median end error lower on all 4 logs; that
+ * outage 103 -> 7 m. Sigma: TURN_SIGMA + TURN_SIGMA_REL*v, combined with
+ * TURN_ACC_SIGMA / |w| (lateral accel error from road bank / roll). */
+#define TURN_W_MIN_DPS         4.0
+#define TURN_WIN_S             1.0
+#define TURN_SIGMA             0.2     /* m/s */
+#define TURN_SIGMA_REL         0.05
+#define TURN_ACC_SIGMA         0.08    /* m/s^2 */
 
 /* Stationary detection (vehicle, engine may be idling) */
 /* 2026-12-12 evening drives, engine idling at stops: accel 2 s std p90 0.10-0.15,
@@ -294,7 +308,7 @@ static void open_logs(app_t *A) {
             "err_E,err_N,err_H,gnss_reject,gnss_used_pos,gnss_used_vel,nis_pos,nis_vel,"
             "snap_applied,reacq_active,outage_s,outage_sim,zupt_active,zaru_active,"
             "a_fwd_mps2,w_up_dps,roll_deg,pitch_deg,ahrs_yaw_deg,temp_c,imu_quality,imu_cal_state,"
-            "ahrs_bias_sflp,driver_dropped,fifo_overrun,mountcal_step,marker\n");
+            "ahrs_bias_sflp,driver_dropped,fifo_overrun,mountcal_step,marker,turn_speed_mps\n");
         fflush(A->navlog);
     }
     if (A->o.imu_log_hz > 0) {
@@ -665,6 +679,7 @@ typedef struct {
     int reacq;             /* a fix was held back since the last log row (waiting for good_run) */
     double v_ref;          /* last GNSS speed used (NAN: none yet): DR speed bound */
     double t_vlim;
+    double turn_speed;     /* turn-speed measurement applied since the last log row (NAN: none) */
 } gnss_status_t;
 
 static void handle_udp_ctl(app_t *A) {
@@ -740,6 +755,7 @@ static void *imu_thread(void *arg) {
     double t_imu_ready = -1, still_w_sum = 0, t_gbias_since = -1;
     float gb_v[3] = { 0.0f, 0.0f, 0.0f };     /* gyro bias, vehicle frame, rad/s (learnt at stops) */
     bool gb_init = false, was_still = false;
+    double tw_ay = 0, tw_w = 0, tw_T = 0, tw_wmin = 1e9, tw_wmax = -1e9;   /* turn-speed window */
     int still_w_n = 0, last_marker = 0;
     bool moved_since_start = false, zupt_now = false, zaru_now = false;
     uint8_t frame[IMU_WIRE_V2_FRAME_SIZE];
@@ -748,6 +764,7 @@ static void *imu_thread(void *arg) {
     memset(&G, 0, sizeof(G));
     G.v_ref = NAN;
     G.t_vlim = -1.0;
+    G.turn_speed = NAN;
     dr_nav_default_cfg(&ncfg);
     dr_nav_init(&A->nav, &ncfg);
     if (saved.valid) {
@@ -978,6 +995,29 @@ static void *imu_thread(void *arg) {
                 nav_hist_shift(xb, &A->nav);
         }
 
+        /* Speed from the turn rate while dead-reckoning (centripetal: a_lat = v * w) */
+        if (A->imu_ok && dt > 0.0 && dt <= 0.05) {
+            tw_ay += fo.lin_acc_level_mps2[1] * dt; tw_w += w_up * dt; tw_T += dt;
+            if (w_up < tw_wmin) tw_wmin = w_up;
+            if (w_up > tw_wmax) tw_wmax = w_up;
+            if (tw_T >= TURN_WIN_S) {
+                double ay = tw_ay / tw_T, w = tw_w / tw_T;
+                bool in_dr = G.t_last_used > 0 && t - G.t_last_used >= GNSS_TIMEOUT_S;
+                if (A->nav.aligned && in_dr && tw_wmin * tw_wmax > 0.0 &&
+                    fabs(w) > TURN_W_MIN_DPS * D2R && A->nav.x[DR_V] > 1.0) {
+                    double vt = ay / w;
+                    if (vt > 1.0 && vt < MAX_GNSS_SPEED_MPS) {
+                        double xb[DR_NX];
+                        memcpy(xb, A->nav.x, sizeof(xb));
+                        dr_nav_update_speed(&A->nav, vt, hypot(TURN_SIGMA + TURN_SIGMA_REL * vt, TURN_ACC_SIGMA / fabs(w)));
+                        nav_hist_shift(xb, &A->nav);
+                        G.turn_speed = vt;
+                    }
+                }
+                tw_ay = tw_w = tw_T = 0.0; tw_wmin = 1e9; tw_wmax = -1e9;
+            }
+        }
+
         /* heading from the saved state when the vehicle has not moved since power-up */
         if (A->imu_ok && !A->nav.aligned && saved.valid && !moved_since_start) {
             bool use = false;
@@ -1058,7 +1098,7 @@ static void *imu_thread(void *arg) {
                 "%.3f,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,"
                 "%d,%d,%.2f,%d,%d,%d,"
                 "%.4f,%.4f,%.3f,%.3f,%.2f,%.2f,%.0f,%d,"
-                "%d,%u,%d,%d,%d\n",
+                "%d,%u,%d,%d,%d,%.2f\n",
                 t, mode_name[A->mode], lat, lon, A->nav.x[DR_PE], A->nav.x[DR_PN], A->nav.x[DR_V],
                 A->nav.x[DR_PSI] * R2D, fmod(450.0 - A->nav.x[DR_PSI] * R2D, 360.0),
                 A->nav.x[DR_BG] * R2D, A->nav.x[DR_BA], A->nav.x[DR_SG],
@@ -1072,7 +1112,8 @@ static void *imu_thread(void *arg) {
                 a_fwd, w_up * R2D, (double)fo.euler_ahrs_deg[0], (double)fo.euler_ahrs_deg[1],
                 (double)fo.euler_ahrs_deg[2], (double)fo.temp_c, (double)out.quality_score, (int)out.cal_state,
                 (fo.flags & IMU_FF_AHRS_SFLP_BIAS) ? 1 : 0, fo.driver_dropped,
-                (fo.flags & IMU_FF_FIFO_OVERRUN) ? 1 : 0, A->mc_step, last_marker);
+                (fo.flags & IMU_FF_FIFO_OVERRUN) ? 1 : 0, A->mc_step, last_marker, G.turn_speed);
+            G.turn_speed = NAN;
             G.fresh = G.reject = G.used_pos = G.used_vel = G.snap = G.reacq = 0;
         }
         if (t - t_flush >= 1.0) {

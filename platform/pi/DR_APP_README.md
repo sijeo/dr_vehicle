@@ -208,6 +208,7 @@ Main `navlog` columns:
 | `a_fwd_mps2`, `w_up_dps`, `roll_deg`, `pitch_deg`, `ahrs_yaw_deg` | IMU inputs to the filter, AHRS attitude |
 | `temp_c`, `imu_quality`, `ahrs_bias_sflp`, `driver_dropped`, `fifo_overrun` | IMU health |
 | `mountcal_step`, `marker` | calibration step, button marker count |
+| `turn_speed_mps` | speed measured from a turn (lateral accel / yaw rate) and applied in NAV_DR; empty otherwise |
 
 Copy the logs to a PC with: `scp -r sijeo@<pi-ip>:/home/sijeo/nav_logs .`
 
@@ -284,6 +285,7 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | mount calibration never leaves step 2 | the turn was not 150–210°, or the vehicle was not still for 5 s; short-press to skip. Before the gyro-bias change the SFLP bias made real 172° turns read 120° |
 | turns too small/large in NAV_DR, `bg` swinging ±10 °/min | gyro bias: compare `gyro_bias_z` with the SFLP value in the `status` line; the bias is learnt only at stops, so stop now and then |
 | GNSS fixes arrive every ~1.12 s, latency 1.75–3 s | the receiver produces more NMEA than the UART carries and falls behind (it drops ~1 epoch in 9). Raise the baud rate or switch off GSV/GSA/GLL/VTG on the receiver; then re-measure the latency with `plot_dr_log.py` |
+| NAV_DR turns at the right angle but too early/late (passes the junction, then runs parallel to the road) | along-track speed error, usually after hard braking or accelerating at the outage start (the AHRS takes part of it as tilt). Turns correct it (`turn_speed_mps`); a straight outage cannot be corrected without a wheel-speed input |
 | many `GNSS reject: pos_jump` | multipath (buildings); expected occasionally; DR bridges them |
 | `snap_applied` repeating | DR and GNSS disagree persistently: check the mount calibration, or GNSS latency (`--gnss-latency`, `--gnss-vel-latency`; compare with the estimate `tools/plot_dr_log.py` prints) |
 | button does nothing | pull-up missing (`gpio=26=ip,pu`), wrong pin, or kernel ≥ 6.6 needs `--gpio-base 512` |
@@ -300,6 +302,7 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | AHRS gains | `ahrs_kp` / `ahrs_ki` in `main()` (0.3 / 0); `ahrs_kp_moving` 0.05 above 1 m/s (best of 0.02–0.1 on the 2026-12-12 drives), with the centripetal acceleration removed from the gravity reference |
 | stationary detection | `STILL_*`: accel 2 s std < 0.20 m/s², gyro < 0.5 °/s (0.4 without GNSS), held 1 s, and GNSS speed < 0.3 m/s when GNSS is recent (engine idling: accel std p90 0.10–0.15 at stops) |
 | gyro bias learning | `GYRO_BIAS_TAU_S` (5 s) at confirmed stops |
+| speed from turns | `TURN_*`: in NAV_DR, every 1 s with the yaw rate above `TURN_W_MIN_DPS` (4 °/s, same sign all second), the speed a_lat/ω is applied with σ = (0.2 + 0.05·v) ⊕ 0.08/\|ω\| m/s. Replay on the 2026-12-12 drives: median outage end error 15 s outages 8–18 → 8–13 m, 30 s outages 35–57 → 10–54 m; the 21-27-57 outage that passed the junction 103 → 7 m |
 
 Known limits: planar navigation (altitude is logged from GNSS only); no wheel-speed input; no GNSS
 lever-arm correction (mount the antenna above the IMU if possible); the SFLP attitude is not used
@@ -318,6 +321,7 @@ python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --fixes none  
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --vmax-margin 3 --reacq-n 2   # try other limits
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --outage-test log    # the outages the drive itself simulated
 python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --outage-test 60,20   # GNSS off 20 s per minute
+python tools/replay_dr.py platform/pi/nav_logs/navlog_<stamp>.csv --turn-w 6 --turn-sigma 0.3   # other turn-speed settings
 ```
 
 It prints the error against the GNSS fixes (with the measured GNSS latency), the error at the end
