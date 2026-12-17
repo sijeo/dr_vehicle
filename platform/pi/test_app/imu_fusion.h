@@ -90,6 +90,7 @@ typedef struct {
     bool     motion_valid;
     float    motion_speed_mps;
     float    kp_moving;
+    bool     force_moving;    /* imu_fusion_set_moving(): kp_moving whatever the speed */
 
     /* Gyro bias supplied by the caller (imu_fusion_set_gyro_bias), vehicle frame,
      * rad/s. Used instead of the SFLP bias when set. */
@@ -137,6 +138,13 @@ void imu_fusion_set_mount(imu_fusion_t *f, float mount_R_bv[3][3]);
  * the plain AHRS (bench, streamer). */
 #define IMU_AHRS_MOVING_SPEED 1.0f
 void imu_fusion_set_motion(imu_fusion_t *f, float speed_mps, float kp_moving);
+
+/* Optional: the caller knows the vehicle is moving although the speed passed to
+ * imu_fusion_set_motion() may be below IMU_AHRS_MOVING_SPEED (a dead-reckoned
+ * speed that has drifted to ~0): use kp_moving anyway. Otherwise a low speed
+ * estimate selects the fast gain, which takes the next pull-away as tilt and
+ * keeps the speed estimate low (2026-12-17 13-40-33 U-turn). */
+void imu_fusion_set_moving(imu_fusion_t *f, bool moving);
 
 /* Optional: gyro bias (vehicle frame, rad/s) to remove from the raw gyro, in
  * place of the SFLP bias. The SFLP bias is accurate while the board stays still,

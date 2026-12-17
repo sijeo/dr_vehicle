@@ -212,6 +212,10 @@ void imu_fusion_set_motion(imu_fusion_t *f, float speed_mps, float kp_moving) {
     f->kp_moving = kp_moving;
 }
 
+void imu_fusion_set_moving(imu_fusion_t *f, bool moving) {
+    f->force_moving = moving;
+}
+
 /* Learn whether the SFLP quaternion maps sensor->world (direct) or the
  * inverse, by comparing both predictions of gravity against the
  * accelerometer while the IMU is still and visibly tilted. Level poses
@@ -320,7 +324,7 @@ void imu_fusion_update(imu_fusion_t *f, const imu_sflp_input_t *in, const imu_ou
             acc_ahrs[1] -= f->motion_speed_mps * gyro_ahrs[2];
             ahrs_acc_ok = fabsf(vnorm(acc_ahrs) - g_ref) < AHRS_ACC_TOL * g_ref &&
                           !(core->quality_flags & IMU_QF_BUMP);
-            if (f->motion_speed_mps > IMU_AHRS_MOVING_SPEED && f->kp_moving > 0.0f)
+            if ((f->motion_speed_mps > IMU_AHRS_MOVING_SPEED || f->force_moving) && f->kp_moving > 0.0f)
                 f->ahrs.kp = f->kp_moving;
         }
         mahony_update(&f->ahrs, gyro_ahrs, acc_ahrs, dt, ahrs_acc_ok);

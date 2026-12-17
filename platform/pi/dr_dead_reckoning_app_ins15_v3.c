@@ -680,6 +680,7 @@ typedef struct {
     double v_ref;          /* last GNSS speed used (NAN: none yet): DR speed bound */
     double t_vlim;
     double turn_speed;     /* turn-speed measurement applied since the last log row (NAN: none) */
+    bool may_rev;          /* a stop was seen since the last forward speed measurement: DR may reverse */
 } gnss_status_t;
 
 static void handle_udp_ctl(app_t *A) {
@@ -765,6 +766,7 @@ static void *imu_thread(void *arg) {
     G.v_ref = NAN;
     G.t_vlim = -1.0;
     G.turn_speed = NAN;
+    G.may_rev = true;
     dr_nav_default_cfg(&ncfg);
     dr_nav_init(&A->nav, &ncfg);
     if (saved.valid) {
@@ -809,6 +811,11 @@ static void *imu_thread(void *arg) {
                                                                           : A->cfg.gravity_mps2;
         /* vehicle speed for the AHRS (centripetal compensation, lower gain while moving) */
         imu_fusion_set_motion(&A->fu, (float)fabs(A->nav.x[DR_V]), A->o.ahrs_kp_moving);
+        /* in DR the speed above is the filter's own: when it has drifted to ~0 while the
+         * vehicle moves, the fast gain would take the next pull-away as tilt. Moving gain
+         * unless the stop detector says stationary (t_prev, was_still: previous sample). */
+        imu_fusion_set_moving(&A->fu, A->nav.aligned && !was_still && G.t_last_used > 0 &&
+                                      t_prev - G.t_last_used >= GNSS_TIMEOUT_S);
         imu_fusion_set_gyro_bias(&A->fu, gb_init ? gb_v : NULL);
         imu_fusion_update(&A->fu, &sfi, &out, (float)g_ref, &fo);
         t = (double)last_t_ns * 1e-9;
@@ -881,6 +888,7 @@ static void *imu_thread(void *arg) {
             else t_still_since = -1;
             still = t_still_since >= 0 && (t - t_still_since) >= STILL_HOLD_S;
             was_still = still;
+            if (still) G.may_rev = true;
             if (!still && A->imu_ok && t_still_since < 0 && gnss_recent && G.last.speed > 1.0) moved_since_start = true;
             if (!still && A->imu_ok && !gnss_recent && fabs(a_fwd) > 1.0) moved_since_start = true;
         }
@@ -973,7 +981,7 @@ static void *imu_thread(void *arg) {
                             r = dr_nav_update_vel(&A->nav, ve, vn, A->o.gnss_vel_sigma, &nis), G.nis_vel = nis;
                         else
                             r = dr_nav_update_speed(&A->nav, spd_g, A->o.gnss_vel_sigma);
-                        if (r == DR_UPD_APPLIED || r == DR_UPD_REALIGNED) { G.used_vel = 1; G.t_last_used = t; G.v_ref = spd_g; }
+                        if (r == DR_UPD_APPLIED || r == DR_UPD_REALIGNED) { G.used_vel = 1; G.t_last_used = t; G.v_ref = spd_g; if (spd_g > 1.0) G.may_rev = false; }
                         if (r == DR_UPD_REALIGNED)
                             dbg(A, "speed/heading re-aligned to GNSS velocity (%.1f m/s, course %.1f deg)",
                                 spd_g, (double)m.course_deg);
@@ -991,7 +999,10 @@ static void *imu_thread(void *arg) {
             double xb[DR_NX];
             G.t_vlim = t;
             memcpy(xb, A->nav.x, sizeof(xb));
-            if (dr_nav_limit_speed(&A->nav, DR_VMIN, G.v_ref + DR_VMAX_MARGIN, DR_VLIMIT_SIGMA))
+            /* no reversing without a stop: a vehicle that was not seen to stop since its last
+             * forward speed measurement still drives forward (2026-12-17 13-40-33: the speed
+             * drifted to -2 m/s after a slow U-turn while the vehicle drove off at 6 m/s) */
+            if (dr_nav_limit_speed(&A->nav, G.may_rev ? DR_VMIN : 0.0, G.v_ref + DR_VMAX_MARGIN, DR_VLIMIT_SIGMA))
                 nav_hist_shift(xb, &A->nav);
         }
 
@@ -1004,7 +1015,7 @@ static void *imu_thread(void *arg) {
                 double ay = tw_ay / tw_T, w = tw_w / tw_T;
                 bool in_dr = G.t_last_used > 0 && t - G.t_last_used >= GNSS_TIMEOUT_S;
                 if (A->nav.aligned && in_dr && tw_wmin * tw_wmax > 0.0 &&
-                    fabs(w) > TURN_W_MIN_DPS * D2R && A->nav.x[DR_V] > 1.0) {
+                    fabs(w) > TURN_W_MIN_DPS * D2R && !was_still) {   /* not on the DR speed: it may be the wrong one */
                     double vt = ay / w;
                     if (vt > 1.0 && vt < MAX_GNSS_SPEED_MPS) {
                         double xb[DR_NX];
@@ -1012,6 +1023,7 @@ static void *imu_thread(void *arg) {
                         dr_nav_update_speed(&A->nav, vt, hypot(TURN_SIGMA + TURN_SIGMA_REL * vt, TURN_ACC_SIGMA / fabs(w)));
                         nav_hist_shift(xb, &A->nav);
                         G.turn_speed = vt;
+                        G.may_rev = false;
                     }
                 }
                 tw_ay = tw_w = tw_T = 0.0; tw_wmin = 1e9; tw_wmax = -1e9;

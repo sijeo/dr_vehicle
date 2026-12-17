@@ -286,6 +286,7 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | turns too small/large in NAV_DR, `bg` swinging ±10 °/min | gyro bias: compare `gyro_bias_z` with the SFLP value in the `status` line; the bias is learnt only at stops, so stop now and then |
 | GNSS fixes arrive every ~1.12 s, latency 1.75–3 s | the receiver produces more NMEA than the UART carries and falls behind (it drops ~1 epoch in 9). Raise the baud rate or switch off GSV/GSA/GLL/VTG on the receiver; then re-measure the latency with `plot_dr_log.py` |
 | NAV_DR turns at the right angle but too early/late (passes the junction, then runs parallel to the road) | along-track speed error, usually after hard braking or accelerating at the outage start (the AHRS takes part of it as tilt). Turns correct it (`turn_speed_mps`); a straight outage cannot be corrected without a wheel-speed input |
+| NAV_DR runs backwards / stands still after a slow U-turn | speed lost in the slow turn and the pull-away after it (fixed 2026-12-17: turn update independent of the DR speed, AHRS moving gain in DR, no reversing without a stop). A long straight outage right after a U-turn still drifts: the pull-away is partly taken as tilt |
 | many `GNSS reject: pos_jump` | multipath (buildings); expected occasionally; DR bridges them |
 | `snap_applied` repeating | DR and GNSS disagree persistently: check the mount calibration, or GNSS latency (`--gnss-latency`, `--gnss-vel-latency`; compare with the estimate `tools/plot_dr_log.py` prints) |
 | button does nothing | pull-up missing (`gpio=26=ip,pu`), wrong pin, or kernel ≥ 6.6 needs `--gpio-base 512` |
@@ -298,11 +299,12 @@ First drives (a second person handles the laptop/notes; never touch the button w
 | stationary detection, mount-calibration thresholds | `STILL_*`, `MC_*` defines at the top of the app |
 | GNSS validation limits | `GNSS_*` / `MAX_GNSS_*` defines at the top of the app |
 | leaving DR | `GNSS_REACQ_N` (3) fixes in a row with HDOP ≤ `GNSS_REACQ_HDOP` (3.0) and none rejected before GNSS is used again; debug log `GNSS re-acquired after ...` |
-| DR speed bound | while in NAV_DR the speed is held within [`DR_VMIN` −2, last GNSS speed + `DR_VMAX_MARGIN` 5] m/s; without it the integrated speed runs away within a minute. A drive that speeds up a lot during a long outage is under-estimated |
+| DR speed bound | while in NAV_DR the speed is held within [`DR_VMIN` −2, last GNSS speed + `DR_VMAX_MARGIN` 5] m/s; the lower bound is 0 unless a stop was detected since the last forward speed measurement (a vehicle stops before it reverses); without it the integrated speed runs away within a minute. A drive that speeds up a lot during a long outage is under-estimated |
 | AHRS gains | `ahrs_kp` / `ahrs_ki` in `main()` (0.3 / 0); `ahrs_kp_moving` 0.05 above 1 m/s (best of 0.02–0.1 on the 2026-12-12 drives), with the centripetal acceleration removed from the gravity reference |
 | stationary detection | `STILL_*`: accel 2 s std < 0.20 m/s², gyro < 0.5 °/s (0.4 without GNSS), held 1 s, and GNSS speed < 0.3 m/s when GNSS is recent (engine idling: accel std p90 0.10–0.15 at stops) |
 | gyro bias learning | `GYRO_BIAS_TAU_S` (5 s) at confirmed stops |
-| speed from turns | `TURN_*`: in NAV_DR, every 1 s with the yaw rate above `TURN_W_MIN_DPS` (4 °/s, same sign all second), the speed a_lat/ω is applied with σ = (0.2 + 0.05·v) ⊕ 0.08/\|ω\| m/s. Replay on the 2026-12-12 drives: median outage end error 15 s outages 8–18 → 8–13 m, 30 s outages 35–57 → 10–54 m; the 21-27-57 outage that passed the junction 103 → 7 m |
+| AHRS gain in NAV_DR | moving gain whenever not detected stationary (`imu_fusion_set_moving`), not only above 1 m/s of DR speed: a DR speed drifted to ~0 otherwise selected the fast gain, which took the next pull-away as tilt (2026-12-17 U-turn) |
+| speed from turns | `TURN_*`: in NAV_DR (not while stationary; it does not depend on the DR speed), every 1 s with the yaw rate above `TURN_W_MIN_DPS` (4 °/s, same sign all second), the speed a_lat/ω is applied with σ = (0.2 + 0.05·v) ⊕ 0.08/\|ω\| m/s. Replay on the 2026-12-12 drives: median outage end error 15 s outages 8–18 → 8–13 m, 30 s outages 35–57 → 10–54 m; the 21-27-57 outage that passed the junction 103 → 7 m |
 
 Known limits: planar navigation (altitude is logged from GNSS only); no wheel-speed input; no GNSS
 lever-arm correction (mount the antenna above the IMU if possible); the SFLP attitude is not used
